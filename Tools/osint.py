@@ -42,7 +42,6 @@ import ipaddress
 import json
 import os
 import re
-import socket
 import sqlite3
 import threading
 import time
@@ -77,7 +76,7 @@ except Exception:  # pragma: no cover
         print(msg)
 
 
-USER_AGENT = "DorkEye-OSINT/1.2 (+https://github.com/xPloits3c/dorkeye)"
+USER_AGENT = "DorkEye-OSINT/1.3 (+https://github.com/xPloits3c/dorkeye)"
 
 # ── MetaByte extractors ───────────────────────────────────────────────────────
 # MetaByte (xPloits3c/MetaByte) only extracts emails/phones/IPs/URLs from text
@@ -119,6 +118,26 @@ def _extract_contacts(text: str) -> Tuple[List[str], List[str]]:
             phones.append(p)
     return sorted(set(emails)), sorted(set(phones))
 
+_TEL_RE = re.compile(r"""href\s*=\s*["']\s*tel:([^"'>]+)["']""", re.IGNORECASE)
+_MAILTO_RE = re.compile(r"""href\s*=\s*["']\s*mailto:([^"'?>]+)""", re.IGNORECASE)
+
+
+def _page_contacts(body: str, sec_txt: str = "") -> Tuple[List[str], List[str]]:
+    """
+    Contacts from a web page, precision first:
+      * emails  -> MetaByte over body + security.txt, plus mailto: links
+      * phones  -> ONLY tel: links in the page and numbers in security.txt.
+    Running the phone regex over a whole HTML page catches prices, IDs,
+    timestamps and tracking numbers; a tel: link is an explicit declaration.
+    """
+    from urllib.parse import unquote
+    body = body or ""
+    mailto = " ".join(unquote(m) for m in _MAILTO_RE.findall(body))
+    emails, _ = _extract_contacts(body + "\n" + sec_txt + "\n" + mailto)
+    tel = " ; ".join(unquote(t).strip() for t in _TEL_RE.findall(body))
+    _, phones = _extract_contacts(tel + " ; " + (sec_txt or ""))
+    return emails, phones
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  [1] Graph node
 # ══════════════════════════════════════════════════════════════════════════════
@@ -136,6 +155,9 @@ class OsintNode:
     data: Dict[str, Any] = field(default_factory=dict)
     id: Optional[int] = None            # assigned by the DB
     ts: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    # In-memory link to a parent created in the same resolver call (its DB id
+    # is not known yet when the child is built). Never persisted.
+    parent: Optional["OsintNode"] = field(default=None, repr=False, compare=False)
 
     def key(self) -> Tuple[str, str]:
         """Dedup key: an entity is unique by (type, value)."""
@@ -195,8 +217,14 @@ class OsintDB:
             )
             self._conn.commit()
 
+    _CI_TYPES = ("domain", "host", "ip", "email")
+
     def add(self, node: OsintNode) -> Optional[int]:
         """Insert a node. Returns its id, or None if the entity already exists."""
+        node.objectid = node.objectid.strip()
+        if node.objtype in self._CI_TYPES:
+            # Same entity, different case (Example.com / example.com) → one node.
+            node.objectid = node.objectid.lower()
         with self._lock:
             try:
                 cur = self._conn.execute(
@@ -336,13 +364,23 @@ class Http:
 
 Resolver = Callable[[OsintNode, Http], List[OsintNode]]
 
-_PRIVATE_NET = re.compile(
-    r"^(?:localhost$|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|0\.|169\.254\.|::1$|fc|fd)"
-)
+_LOCAL_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home.arpa")
 
 
 def _is_private(host: str) -> bool:
-    return bool(_PRIVATE_NET.match(host.lower().strip()))
+    """
+    True for loopback / private / link-local IPs and local-only hostnames.
+    The old prefix regex also matched public names such as fcbarcelona.com or
+    fdic.gov ("fc"/"fd" is an IPv6 ULA prefix, not a hostname rule).
+    """
+    h = (host or "").strip().lower().strip("[]").rstrip(".")
+    if not h:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return h == "localhost" or h.endswith(_LOCAL_SUFFIXES)
+    return not ip.is_global
 
 
 _HOSTNAME_RE = re.compile(
@@ -375,39 +413,70 @@ def _child(node: OsintNode, objectid: str, objtype: str, source: str,
         depth=node.depth + 1,
         status="ok",
         data=data or {},
+        parent=node,
     )
+
+
+# Max subdomains kept from crt.sh per domain. Big targets return tens of
+# thousands of names, which alone would exhaust max_nodes (and every one of
+# them is DNS-resolved afterwards). 0 = no limit. CLI: --crtsh-max.
+CRTSH_MAX_HOSTS = 300
 
 
 def resolve_crtsh(node: OsintNode, http: Http) -> List[OsintNode]:
     """domain -> subdomains from crt.sh Certificate Transparency logs."""
     domain = resolve_placeholders("<objectid>", node)
     url = f"https://crt.sh/?q=%25.{domain}&output=json"
-    out: List[OsintNode] = []
     try:
         data = http.get_json(url)
     except Exception as exc:
         node.data["crtsh_error"] = str(exc)
-        return out
-    seen = set()
+        return []
+    # name -> (newest not_before seen, issuer)
+    found: Dict[str, Tuple[str, str]] = {}
     for entry in data if isinstance(data, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        nb = str(entry.get("not_before") or entry.get("entry_timestamp") or "")
         for name in str(entry.get("name_value", "")).splitlines():
             name = name.strip().lstrip("*.").lower()
-            if not name or name in seen or name == domain:
-                continue
-            if not name.endswith("." + domain) and name != domain:
+            if not name or name == domain or not name.endswith("." + domain):
                 continue
             if not _is_valid_hostname(name):
                 continue
-            seen.add(name)
-            out.append(_child(node, name, "host", "crtsh",
-                              {"issuer": entry.get("issuer_name", "")}))
-    return out
+            if name not in found or nb > found[name][0]:
+                found[name] = (nb, entry.get("issuer_name", ""))
+    del data  # crt.sh JSON can be large: free it before building children
+
+    # Keep the most useful names when capping: "interesting" labels first
+    # (dev/admin/vpn/…), then the ones with the most recent certificates
+    # (still alive more often than names last seen years ago).
+    names = sorted(found, key=lambda n: (not _host_is_interesting(n),
+                                         _neg(found[n][0]), n))
+    total = len(names)
+    cap = int(CRTSH_MAX_HOSTS or 0)
+    if cap and total > cap:
+        names = names[:cap]
+        node.data["crtsh_truncated"] = {"kept": cap, "total": total}
+        _log(f"\\[osint] crt.sh: {total} subdomains for {_re(domain)} — "
+             f"keeping {cap} (interesting + most recent). Use --crtsh-max to change.",
+             style="yellow")
+    node.data["crtsh_total"] = total
+    return [_child(node, n, "host", "crtsh",
+                   {"issuer": found[n][1], "last_cert": found[n][0]})
+            for n in names]
+
+
+def _neg(ts: str) -> Tuple[int, ...]:
+    """Sort key that orders ISO timestamps newest-first inside an ascending sort."""
+    return tuple(-ord(c) for c in ts)
 
 
 def resolve_rdap(node: OsintNode, http: Http) -> List[OsintNode]:
     """domain/ip -> RDAP whois summary (registrar, dates, nameservers)."""
     target = resolve_placeholders("<objectid>", node)
-    url = f"https://rdap.org/domain/{target}"
+    kind = "ip" if node.objtype == "ip" or _ip_is_public(target) else "domain"
+    url = f"https://rdap.org/{kind}/{target}"
     try:
         data = http.get_json(url)
     except Exception as exc:
@@ -486,20 +555,35 @@ def _vcard_name(entity: Dict[str, Any]) -> str:
     return ""
 
 
+_DNS_TYPES = {"A": 1, "AAAA": 28, "MX": 15, "NS": 2, "TXT": 16}
+
+
 def resolve_dns(node: OsintNode, http: Http) -> List[OsintNode]:
     """host -> A / AAAA / MX / NS / TXT via Cloudflare DNS-over-HTTPS."""
     host = resolve_placeholders("<objectid>", node)
     if _is_private(host):
         return []
     records: Dict[str, List[str]] = {}
-    for rtype in ("A", "AAAA", "MX", "NS", "TXT"):
+    for rtype, code in _DNS_TYPES.items():
         try:
             data = http.get_json(
                 f"https://cloudflare-dns.com/dns-query?name={host}&type={rtype}",
                 headers={"Accept": "application/dns-json"},
             )
-            answers = [a.get("data", "").strip('"')
-                       for a in data.get("Answer", []) if isinstance(a, dict)]
+            # An A/AAAA query also returns the CNAME chain (type 5): keep only
+            # answers of the requested type, otherwise CNAME targets end up
+            # stored as "ip" nodes.
+            answers: List[str] = []
+            for a in data.get("Answer", []) or []:
+                if not isinstance(a, dict) or a.get("type") != code:
+                    continue
+                val = str(a.get("data", "")).strip().strip('"')
+                if rtype in ("A", "AAAA"):
+                    if not _ip_is_public(val):
+                        continue
+                    val = str(ipaddress.ip_address(val))
+                if val and val not in answers:
+                    answers.append(val)
             if answers:
                 records[rtype] = answers
         except Exception:
@@ -543,11 +627,18 @@ def resolve_http_meta(node: OsintNode, http: Http) -> List[OsintNode]:
         return []
     meta: Dict[str, Any] = {}
     try:
-        r = http.get(target, allow_redirects=True)
+        r = http.get(target, allow_redirects=True, stream=True)
         meta["status"] = r.status_code
         meta["server"] = r.headers.get("Server", "")
         meta["final_url"] = r.url
-        body = r.text[:200000]
+        # Read at most ~200 KB: a large download/ISO must not fill the RAM.
+        raw = b""
+        for chunk in r.iter_content(16384):
+            raw += chunk
+            if len(raw) >= 200000:
+                break
+        r.close()
+        body = raw[:200000].decode(r.encoding or "utf-8", errors="replace")
         m = re.search(r"<title[^>]*>(.*?)</title>", body[:20000],
                       re.IGNORECASE | re.DOTALL)
         meta["title"] = m.group(1).strip()[:200] if m else ""
@@ -567,8 +658,9 @@ def resolve_http_meta(node: OsintNode, http: Http) -> List[OsintNode]:
         meta["security_txt"] = False
 
     children = [_child(node, f"meta:{target}", "meta", "http", meta)]
-    # Harvest contacts from the page body + security.txt (MetaByte parsers).
-    emails, phones = _extract_contacts(body + "\n" + sec_txt)
+    # Harvest contacts: emails from body + security.txt, phones only from
+    # explicit tel: links and security.txt (free-text numbers are mostly noise).
+    emails, phones = _page_contacts(body, sec_txt)
     meta["emails"] = emails
     meta["phones"] = phones
     for e in emails:
@@ -671,6 +763,9 @@ def resolve_ipmeta(node: OsintNode, http: Http) -> List[OsintNode]:
         })]
     return []
 
+
+# Sources that touch the target itself: only run them on in-scope hosts.
+_SCOPED_SOURCES = {"http"}
 
 # Registry of available sources.
 RESOLVERS: Dict[str, Resolver] = {
@@ -809,10 +904,14 @@ class OsintGraphAgent:
         max_nodes: int = 2000,
         rate: float = 0.5,
         fresh: bool = True,
+        crtsh_max: Optional[int] = None,
     ):
         # Load the chain first: an invalid chain must not wipe an existing DB.
         self.chain_name = chain
         self.chain = load_chain(chain)
+        if crtsh_max is not None:
+            global CRTSH_MAX_HOSTS
+            CRTSH_MAX_HOSTS = max(0, int(crtsh_max))
         self.db = OsintDB(db_path, fresh=fresh)
         self.threads = max(1, int(threads))
         self.http = Http(timeout=timeout)
@@ -820,20 +919,24 @@ class OsintGraphAgent:
         self.rate = rate                      # min seconds between calls per worker
         self._emitted = 0
         self._lock = threading.Lock()
+        self.scope: set = set()
 
     # -- seeding ---------------------------------------------------------------
     @staticmethod
     def classify_seed(value: str) -> Tuple[str, str]:
         """Guess the entity type of a raw seed string."""
         v = value.strip()
-        if v.startswith(("http://", "https://")):
-            return (urlparse(v).netloc, "domain")
+        if "://" in v:
+            v = urlparse(v).hostname or ""
+        v = v.strip().strip("[]").rstrip(".").lower()
         try:
-            socket.inet_aton(v)
-            return (v, "ip")
-        except OSError:
+            return (str(ipaddress.ip_address(v)), "ip")
+        except ValueError:
             pass
-        return (v.lower(), "domain")
+        # host:port without scheme
+        if v.count(":") == 1:
+            v = v.split(":", 1)[0]
+        return (v, "domain")
 
     def seed(self, raw_seeds: List[str]) -> List[OsintNode]:
         nodes: List[OsintNode] = []
@@ -852,9 +955,14 @@ class OsintGraphAgent:
         seeds: List[str] = []
         seen = set()
         for r in results or []:
-            url = r.get("url") or r.get("href") or ""
-            host = urlparse(url).netloc if "://" in url else url
-            host = host.split("@")[-1].split(":")[0].strip().lower()
+            url = (r.get("url") or r.get("href") or "").strip()
+            if not url:
+                continue
+            try:
+                host = urlparse(url if "://" in url else "//" + url).hostname or ""
+            except ValueError:
+                continue
+            host = host.strip().rstrip(".").lower()
             if host and host not in seen and not _is_private(host):
                 seen.add(host)
                 seeds.append(host)
@@ -869,7 +977,7 @@ class OsintGraphAgent:
         try:
             children = resolver(node, self.http)
         except Exception as exc:
-            _log(f"[osint] {source} failed on {_re(node.objectid)}: {_re(str(exc))}",
+            _log(f"\\[osint] {source} failed on {_re(node.objectid)}: {_re(str(exc))}",
                  style="yellow")
             return 0
         # Persist any data the resolver stored on the parent (e.g. dns records).
@@ -877,6 +985,12 @@ class OsintGraphAgent:
             self.db.update_status(node.id, "ok", node.data)
         added = 0
         for ch in children:
+            # Child of a node created in this same call (e.g. email under the
+            # whois node): its id exists only now that the parent was inserted.
+            if ch.parent_id is None and ch.parent is not None:
+                ch.parent_id = ch.parent.id
+                if ch.parent_id is None:
+                    ch.parent_id = node.id   # parent was a duplicate → attach here
             with self._lock:
                 if self._emitted >= self.max_nodes:
                     break
@@ -885,11 +999,18 @@ class OsintGraphAgent:
                     added += 1
         return added
 
+    def _in_scope(self, value: str) -> bool:
+        host = value.lower()
+        if "://" in host:
+            host = urlparse(host).hostname or ""
+        return any(host == d or host.endswith("." + d) for d in self.scope)
+
     def run(self, raw_seeds: List[str]) -> OsintReport:
         started = datetime.now(timezone.utc).isoformat()
         seed_nodes = self.seed(raw_seeds)
+        self.scope = {n.objectid for n in seed_nodes if n.objtype == "domain"}
         self._emitted = len(seed_nodes)
-        _log(f"[osint] {len(seed_nodes)} seed node(s) · chain '{self.chain_name}' · "
+        _log(f"\\[osint] {len(seed_nodes)} seed node(s) · chain '{self.chain_name}' · "
              f"{self.threads} thread(s)", style="bold cyan")
 
         # Nodes available for expansion, keyed by type. Start with the seeds.
@@ -898,12 +1019,16 @@ class OsintGraphAgent:
         for step in self.chain:
             source = step.get("source")
             on_types = set(step.get("on", []))
-            targets = [n for n in frontier if n.objtype in on_types]
+            targets = [n for n in frontier
+                       if n.objtype in on_types and n.status != "error"]
+            if source in _SCOPED_SOURCES and self.scope:
+                # Only touch hosts that belong to the seeds: PTR / InternetDB
+                # hostnames (ec2-…amazonaws.com, CDN edges) are out of scope.
+                targets = [n for n in targets if self._in_scope(n.objectid)]
             if not targets:
                 continue
-            _log(f"[osint] step '{source}' → {len(targets)} node(s)", style="cyan")
+            _log(f"\\[osint] step '{source}' → {len(targets)} node(s)", style="cyan")
 
-            produced: List[OsintNode] = []
             q: "Queue[OsintNode]" = Queue()
             for t in targets:
                 q.put(t)
@@ -927,7 +1052,7 @@ class OsintGraphAgent:
             # Rebuild the frontier from the DB so later steps see new nodes.
             frontier = self._load_frontier()
             if self._emitted >= self.max_nodes:
-                _log(f"[osint] node cap {self.max_nodes} reached — stopping.",
+                _log(f"\\[osint] node cap {self.max_nodes} reached — stopping.",
                      style="yellow")
                 break
 
@@ -1071,9 +1196,10 @@ def build_graph(db: "OsintDB") -> Dict[str, Any]:
         key=lambda c: -len(c["hosts"]),
     )
     asn_clusters = sorted(
-        ({"asn": a, "org": next((nodes[_eid('asn', a)]["data"].get("org", "")
-                                 for _ in [0]), ""), "ips": sorted(i)}
-         for a, i in asn_to_ips.items() if len(i) >= 1),
+        ({"asn": a,
+          "org": nodes.get(_eid("asn", a), {}).get("data", {}).get("org", ""),
+          "ips": sorted(i)}
+         for a, i in asn_to_ips.items() if i),
         key=lambda c: -len(c["ips"]),
     )
 
@@ -1109,6 +1235,7 @@ def build_graph(db: "OsintDB") -> Dict[str, Any]:
         "clusters": {"shared_ip": shared_ip, "asn": asn_clusters},
         "findings": findings,
         "counts": dict(counts),
+        "ip_hosts": {ip: sorted(h) for ip, h in ip_to_hosts.items()},
     }
 
 
@@ -1151,6 +1278,109 @@ def export_graphml(graph: Dict[str, Any], path: str) -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 
 
+def _h(s: Any) -> str:
+    import html
+    return html.escape(str(s))
+
+
+# How many items a tag list / host cell shows before folding the rest.
+_FOLD_TAGS = 40
+_FOLD_HOSTS = 3
+
+
+def _fold(items: List[str], limit: int, tag: bool = True, empty: str = "none") -> str:
+    """Render a list, showing the first `limit` items and folding the rest."""
+    if not items:
+        return f'<span class="dim">{_h(empty)}</span>'
+    wrap = (lambda x: f"<span class=tag>{_h(x)}</span>") if tag else \
+           (lambda x: f"<span class=hv>{_h(x)}</span>")
+    head = "".join(wrap(x) for x in items[:limit])
+    rest = items[limit:]
+    if not rest:
+        return head
+    return (head + f'<details class="more"><summary>+{len(rest)} more</summary>'
+            + "".join(wrap(x) for x in rest) + "</details>")
+
+
+def _ip_sort_key(ip: str):
+    try:
+        a = ipaddress.ip_address(ip)
+        return (a.version, int(a))
+    except ValueError:
+        return (9, 0)
+
+
+def _render_ip_groups(graph: Dict[str, Any]) -> Tuple[str, int, int]:
+    """
+    The "All IPs" section, grouped by ASN into collapsible blocks instead of one
+    giant flat table. Returns (html, n_ips, n_groups).
+    """
+    ip_hosts: Dict[str, List[str]] = graph.get("ip_hosts", {}) or {}
+    groups: Dict[str, Dict[str, Any]] = {}
+    for n in graph["nodes"]:
+        if n["type"] != "ip":
+            continue
+        d = n.get("data", {}) or {}
+        asn = f"AS{d['asn']}" if d.get("asn") else "—"
+        g = groups.setdefault(asn, {"org": "", "rows": [], "cves": 0, "cc": set()})
+        g["org"] = g["org"] or d.get("org", "")
+        geo = d.get("geo", {}) or {}
+        cc = geo.get("country_code", "") or geo.get("country", "")
+        if cc:
+            g["cc"].add(cc)
+        vulns = d.get("vulns", []) or []
+        g["cves"] += len(vulns)
+        g["rows"].append((n["label"], d, cc, vulns))
+
+    if not groups:
+        return '<div class="card dim">no IP nodes</div>', 0, 0
+
+    # Biggest ASN first; the "unknown ASN" bucket always last.
+    order = sorted(groups.items(),
+                   key=lambda kv: (kv[0] == "—", -len(kv[1]["rows"]), kv[0]))
+    total = sum(len(g["rows"]) for g in groups.values())
+    out: List[str] = []
+    for gi, (asn, g) in enumerate(order):
+        rows_html = []
+        for ip, d, cc, vulns in sorted(g["rows"], key=lambda r: _ip_sort_key(r[0])):
+            hosts = ip_hosts.get(ip, [])
+            ports = ", ".join(map(str, d.get("ports", []) or []))
+            ptr = ", ".join(d.get("ptr", []) or [])
+            search = " ".join([ip, asn, g["org"], cc, ports, ptr] + hosts
+                              + list(vulns)).lower()
+            cve_cell = (f'<span class="crit" title="{_h(", ".join(vulns))}">'
+                        f'{len(vulns)}</span>') if vulns else '<span class="dim">0</span>'
+            rows_html.append(
+                f'<tr data-s="{_h(search)}"><td class="mono">{_h(ip)}</td>'
+                f'<td>{_fold(hosts, _FOLD_HOSTS, tag=False, empty="—")}</td>'
+                f'<td>{_h(ports) or "<span class=dim>—</span>"}</td>'
+                f'<td>{cve_cell}</td><td>{_h(cc)}</td>'
+                f'<td class="small">{_h(ptr)}</td></tr>'
+            )
+        # Open the first group only when it is small; everything else folded.
+        is_open = " open" if gi == 0 and len(g["rows"]) <= 25 else ""
+        cves = (f' · <span class="crit">{g["cves"]} CVE</span>' if g["cves"] else "")
+        ccs = ", ".join(sorted(g["cc"]))
+        out.append(
+            f'<details class="grp"{is_open}><summary>'
+            f'<b>{_h(asn)}</b> <span class="org">{_h(g["org"] or "unknown org")}</span>'
+            f' <span class="badge">{len(g["rows"])} IP</span>'
+            f'{" <span class=dim>· " + _h(ccs) + "</span>" if ccs else ""}{cves}'
+            f'</summary><div class="tw"><table class="iptab">'
+            f'<tr><th>IP</th><th>Hosts</th><th>Ports</th><th>CVE</th><th>CC</th>'
+            f'<th>PTR</th></tr>{"".join(rows_html)}</table></div></details>'
+        )
+    return "".join(out), total, len(groups)
+
+
+def _fmt_ts(ts: str) -> str:
+    """ISO timestamp -> '2026-12-03 18:58 UTC' for the report header."""
+    try:
+        return datetime.fromisoformat(ts).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except Exception:
+        return str(ts)
+
+
 def render_html(report: "OsintReport", graph: Dict[str, Any],
                 sqlite_b64: str = "") -> str:
     """
@@ -1173,17 +1403,17 @@ def render_html(report: "OsintReport", graph: Dict[str, Any],
 
     f = graph["findings"]
     vuln_rows = "".join(
-        f"<tr><td>{_h(v['ip'])}</td><td>{_h(', '.join(v['vulns']))}</td>"
+        f"<tr><td class=mono>{_h(v['ip'])}</td>"
+        f"<td>{_fold(v['vulns'], 8)}</td>"
         f"<td>{_h(', '.join(map(str, v['ports'])))}</td></tr>"
         for v in f["vulnerable_ips"]
     ) or '<tr><td colspan="3" class="dim">none</td></tr>'
-    ihosts = "".join(f"<span class=tag>{_h(h)}</span>" for h in f["interesting_hosts"]) \
-        or '<span class="dim">none</span>'
+    ihosts = _fold(f["interesting_hosts"], _FOLD_TAGS)
     ports = "".join(f"<span class=tag>{_h(p)}<small>×{_h(c)}</small></span>"
                     for p, c in f["top_ports"]) or '<span class="dim">none</span>'
     shared = "".join(
-        f"<tr><td>{_h(c['ip'])}</td><td>{len(c['hosts'])}</td>"
-        f"<td>{_h(', '.join(c['hosts']))}</td></tr>"
+        f"<tr><td class=mono>{_h(c['ip'])}</td><td>{len(c['hosts'])}</td>"
+        f"<td>{_fold(c['hosts'], 5, tag=False)}</td></tr>"
         for c in graph["clusters"]["shared_ip"]
     ) or '<tr><td colspan="3" class="dim">no shared-IP pivots</td></tr>'
     asn_rows = "".join(
@@ -1191,32 +1421,24 @@ def render_html(report: "OsintReport", graph: Dict[str, Any],
         f"<td>{len(c['ips'])}</td></tr>"
         for c in graph["clusters"]["asn"]
     ) or '<tr><td colspan="3" class="dim">none</td></tr>'
-    counts = " · ".join(f"{k}: <b>{v}</b>" for k, v in sorted(graph["counts"].items()))
+    counts = " · ".join(f"{_h(k)}: <b>{_h(v)}</b>"
+                        for k, v in sorted(graph["counts"].items()))
 
-    # Full IP table — every IP node with its enrichment (fixes "not all IPs shown").
-    ip_rows = ""
-    for n in graph["nodes"]:
-        if n["type"] != "ip":
-            continue
-        d = n.get("data", {})
-        geo = d.get("geo", {}) or {}
-        ip_rows += (
-            f"<tr><td>{_h(n['label'])}</td>"
-            f"<td>{_h(', '.join(map(str, d.get('ports', []))))}</td>"
-            f"<td>{_h(('AS'+str(d['asn'])) if d.get('asn') else '')}</td>"
-            f"<td>{_h(d.get('org',''))}</td>"
-            f"<td>{_h(geo.get('country_code','') or geo.get('country',''))}</td>"
-            f"<td>{_h(', '.join(d.get('ptr', [])))}</td></tr>"
-        )
-    ip_rows = ip_rows or '<tr><td colspan="6" class="dim">no IP nodes</td></tr>'
+    ip_groups, n_ips, n_groups = _render_ip_groups(graph)
+
+    trunc = [(n["label"], n["data"]["crtsh_truncated"]) for n in graph["nodes"]
+             if isinstance(n.get("data"), dict) and n["data"].get("crtsh_truncated")]
+    if trunc:
+        counts += "".join(
+            f'<br><span class="warn">⚠ crt.sh: {_h(d)} has {_h(t["total"])} subdomains, '
+            f'kept {_h(t["kept"])} (interesting + most recent first)</span>'
+            for d, t in trunc)
 
     # Contacts — email / phone nodes harvested via MetaByte.
     emails = sorted({n["label"] for n in graph["nodes"] if n["type"] == "email"})
     phones = sorted({n["label"] for n in graph["nodes"] if n["type"] == "phone"})
-    emails_html = "".join(f"<span class=tag>{_h(e)}</span>" for e in emails) \
-        or '<span class="dim">none</span>'
-    phones_html = "".join(f"<span class=tag>{_h(p)}</span>" for p in phones) \
-        or '<span class="dim">none</span>'
+    emails_html = _fold(emails, _FOLD_TAGS)
+    phones_html = _fold(phones, _FOLD_TAGS)
 
     sqlite_btn = (
         '<button onclick="dl(\'sqlite\')">⬇ SQLite</button>' if sqlite_b64 else ''
@@ -1228,18 +1450,21 @@ def render_html(report: "OsintReport", graph: Dict[str, Any],
 
     return _HTML_TEMPLATE.format(
         seeds=_h(", ".join(report.seeds)), chain=_h(report.chain),
-        total=report.total, finished=_h(report.finished),
+        total=report.total, finished=_h(_fmt_ts(report.finished)),
         counts=counts, vuln_rows=vuln_rows, ihosts=ihosts, ports=ports,
-        shared=shared, asn_rows=asn_rows, ip_rows=ip_rows,
+        shared=shared, asn_rows=asn_rows, ip_groups=ip_groups,
+        n_ips=n_ips, n_groups=n_groups,
+        n_shared=len(graph["clusters"]["shared_ip"]),
+        n_asn=len(graph["clusters"]["asn"]),
         emails_html=emails_html, phones_html=phones_html,
         sqlite_btn=sqlite_btn, sqlite_script=sqlite_script,
         data_json=data_json,
     )
 
 
-def _h(s: Any) -> str:
-    import html
-    return html.escape(str(s))
+# The embedded SQLite is base64 (+33 %) on top of the JSON already in the page:
+# keep it small so the report stays light. Bigger DBs stay next to the HTML.
+SQLITE_EMBED_MAX = 3 * 1024 * 1024
 
 
 def build_osint_html(report: "OsintReport", graph: Dict[str, Any],
@@ -1249,7 +1474,7 @@ def build_osint_html(report: "OsintReport", graph: Dict[str, Any],
     if db_path and os.path.isfile(db_path):
         try:
             import base64
-            if os.path.getsize(db_path) <= 8 * 1024 * 1024:   # cap embed at 8 MB
+            if os.path.getsize(db_path) <= SQLITE_EMBED_MAX:
                 with open(db_path, "rb") as dbf:
                     sqlite_b64 = base64.b64encode(dbf.read()).decode("ascii")
         except Exception:
@@ -1260,6 +1485,7 @@ def build_osint_html(report: "OsintReport", graph: Dict[str, Any],
 def write_html_report(report: "OsintReport", graph: Dict[str, Any], path: str,
                       db_path: Optional[str] = None) -> str:
     """Write the OSINT HTML report to disk."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(build_osint_html(report, graph, db_path))
     return path
@@ -1274,30 +1500,51 @@ _HTML_TEMPLATE = r"""<!doctype html>
 --accent2:#00cc99;--warn:#ffaa00;--crit:#ff3344;--dim:#009922;}}
 *{{box-sizing:border-box}}
 body{{margin:0;background:var(--bg);color:var(--fg);
-font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:24px}}
+font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:24px;max-width:1400px;margin:auto}}
 h1{{font-size:20px;margin:0 0 2px;color:var(--accent);letter-spacing:.5px}}
 h2{{font-size:14px;margin:26px 0 10px;color:var(--accent2);
 border-bottom:1px solid var(--line);padding-bottom:6px;text-transform:uppercase;letter-spacing:1px}}
-.sub{{color:var(--dim);margin:0 0 14px}}
+h2 .dim{{text-transform:none;letter-spacing:0;font-weight:400}}
+.sub{{color:var(--dim);margin:0 0 14px;overflow-wrap:anywhere}}
 .bar{{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}}
-.bar button{{background:var(--panel);color:var(--fg);border:1px solid var(--line);
+.bar button,.tb button{{background:var(--panel);color:var(--fg);border:1px solid var(--line);
 border-radius:7px;padding:7px 12px;cursor:pointer;font:inherit}}
-.bar button:hover{{border-color:var(--accent);color:var(--accent)}}
+.bar button:hover,.tb button:hover{{border-color:var(--accent);color:var(--accent)}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}}
 .card{{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}}
 .k{{color:var(--dim)}} .b{{font-weight:700}}
+.tw{{overflow-x:auto}}
 table{{width:100%;border-collapse:collapse;margin-top:6px}}
-th,td{{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);
-vertical-align:top;word-break:break-all}}
-th{{color:var(--dim);font-weight:600}}
+th,td{{text-align:left;padding:5px 8px;border-bottom:1px solid #0a3a14;
+vertical-align:top;overflow-wrap:anywhere}}
+th{{color:var(--dim);font-weight:600;position:sticky;top:0;background:#000}}
+td.mono{{white-space:nowrap}} td.small{{font-size:12px;color:var(--dim)}}
 .tag{{display:inline-block;background:#0f1b16;border:1px solid var(--line);
 border-radius:6px;padding:2px 8px;margin:2px}}
 .tag small{{color:var(--dim)}}
+.hv{{display:block}}
 .dim{{color:var(--dim)}}
 .crit{{color:var(--crit)}} .warn{{color:var(--warn)}}
-#svg{{width:100%;height:520px;background:var(--panel);border:1px solid var(--line);border-radius:10px}}
-.legend span{{margin-right:14px}}
+.badge{{display:inline-block;border:1px solid var(--line);border-radius:10px;padding:0 8px;
+font-size:12px;margin-left:6px}}
+details.more{{display:inline-block}}
+details.more>summary{{cursor:pointer;color:var(--accent2);font-size:12px;list-style:none}}
+details.more[open]>summary{{margin-bottom:4px}}
+details.grp,details.sec{{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+margin:8px 0;padding:0 12px}}
+details.grp>summary,details.sec>summary{{cursor:pointer;padding:9px 0;overflow-wrap:anywhere}}
+details.grp>summary .org{{color:var(--fg);opacity:.85}}
+details.grp[open]>summary{{border-bottom:1px solid #0a3a14}}
+details.grp .tw{{max-height:460px;overflow:auto;padding-bottom:8px}}
+.tb{{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0 10px}}
+.tb input{{flex:1;min-width:200px;background:#000;color:var(--fg);border:1px solid var(--line);
+border-radius:7px;padding:7px 10px;font:inherit}}
+#gwrap{{max-height:640px;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px}}
+#svg{{display:block;width:100%}}
+.legend span{{margin-right:14px;cursor:pointer;user-select:none}}
+.legend span.off{{opacity:.3;text-decoration:line-through}}
 .footer{{margin-top:28px;color:var(--dim);font-size:12px}}
+@media (max-width:640px){{body{{padding:12px;font-size:13px}}}}
 </style></head><body>
 <h1>◢ DorkEye — OSINT Correlation Report</h1>
 <p class="sub">Seeds: <b>{seeds}</b> · Chain: <b>{chain}</b> · Nodes: <b>{total}</b> · {finished}</p>
@@ -1313,14 +1560,9 @@ border-radius:6px;padding:2px 8px;margin:2px}}
 
 <div class="card"><span class="k">Entity counts</span><br>{counts}</div>
 
-<h2>Graph</h2>
-<div class="legend card" style="padding:8px 14px">
-<span style="color:#4aa3ff">● domain</span><span style="color:#39d98a">● host</span>
-<span style="color:#ffb454">● ip</span><span style="color:#ff5d6c">● asn</span>
-<span style="color:#9b8cff">● whois</span><span style="color:#f78fb3">● email</span>
-<span style="color:#ffd93d">● phone</span><span style="color:#6b7d7a">● other</span>
-</div>
-<svg id="svg"></svg>
+<h2>Graph <span class="dim">(click a type to hide/show it · large columns are capped)</span></h2>
+<div class="legend card" id="legend" style="padding:8px 14px"></div>
+<div id="gwrap" style="margin-top:8px"><svg id="svg"></svg></div>
 
 <h2>Findings</h2>
 <div class="grid">
@@ -1329,7 +1571,7 @@ border-radius:6px;padding:2px 8px;margin:2px}}
 </div>
 <div class="card" style="margin-top:12px">
   <div class="k">IPs with known CVEs (Shodan InternetDB)</div>
-  <table><tr><th>IP</th><th>CVEs</th><th>Ports</th></tr>{vuln_rows}</table>
+  <div class="tw"><table><tr><th>IP</th><th>CVEs</th><th>Ports</th></tr>{vuln_rows}</table></div>
 </div>
 
 <h2>Contacts (MetaByte)</h2>
@@ -1338,16 +1580,20 @@ border-radius:6px;padding:2px 8px;margin:2px}}
   <div class="card"><div class="k">Phones</div><div style="margin-top:6px">{phones_html}</div></div>
 </div>
 
-<h2>All IPs</h2>
-<div class="card"><table>
-<tr><th>IP</th><th>Ports</th><th>ASN</th><th>Org</th><th>CC</th><th>PTR</th></tr>
-{ip_rows}</table></div>
+<h2>All IPs <span class="dim">· {n_ips} IP in {n_groups} ASN group(s)</span></h2>
+<div class="tb">
+  <input id="ipq" type="search" placeholder="filter: IP, host, ASN, org, country, port, CVE…" autocomplete="off">
+  <button onclick="ipAll(true)">expand all</button>
+  <button onclick="ipAll(false)">collapse all</button>
+  <span id="ipn" class="dim"></span>
+</div>
+<div id="ipgroups">{ip_groups}</div>
 
-<h2>Pivots — shared IP</h2>
-<div class="card"><table><tr><th>IP</th><th>#hosts</th><th>Hosts</th></tr>{shared}</table></div>
+<details class="sec"><summary><b>Pivots — shared IP</b> <span class="badge">{n_shared}</span></summary>
+<div class="tw"><table><tr><th>IP</th><th>#hosts</th><th>Hosts</th></tr>{shared}</table></div></details>
 
-<h2>ASN clusters</h2>
-<div class="card"><table><tr><th>ASN</th><th>Org</th><th>#IPs</th></tr>{asn_rows}</table></div>
+<details class="sec"><summary><b>ASN clusters</b> <span class="badge">{n_asn}</span></summary>
+<div class="tw"><table><tr><th>ASN</th><th>Org</th><th>#IPs</th></tr>{asn_rows}</table></div></details>
 
 <p class="footer">Generated by DorkEye OSINT · data embedded below · all exports run in your browser, offline.</p>
 
@@ -1357,48 +1603,93 @@ border-radius:6px;padding:2px 8px;margin:2px}}
 const DATA = JSON.parse(document.getElementById('data').textContent);
 const COLOR = {{domain:'#4aa3ff',host:'#39d98a',ip:'#ffb454',asn:'#ff5d6c',
 whois:'#9b8cff',email:'#f78fb3',phone:'#ffd93d',url:'#6b7d7a',meta:'#6b7d7a'}};
+const ORDER = ['domain','whois','host','ip','asn','email','phone','url','meta'];
+const HIDDEN = new Set(['url','meta']);   // noisy by default
+const COL_CAP = 60;                        // max nodes drawn per column
+const ROW_H = 14;
 
-// --- lightweight columnar graph (no external libs, deterministic layout) ---
-(function draw(){{
-  const svg=document.getElementById('svg');
-  const W=svg.clientWidth||900,H=520;
-  const order=['domain','whois','host','ip','asn','email','phone','url','meta'];
-  const cols={{}}; order.forEach((t,i)=>cols[t]=i);
-  const byType={{}}; DATA.nodes.forEach(n=>(byType[n.type]=byType[n.type]||[]).push(n));
-  const used=order.filter(t=>byType[t]&&byType[t].length);
-  const colW=W/Math.max(used.length,1);
-  const pos={{}};
-  used.forEach((t,ci)=>{{
-    const arr=byType[t], n=arr.length;
-    arr.forEach((nd,ri)=>{{
-      pos[nd.id]={{x:colW*ci+colW/2, y:H*(ri+1)/(n+1)}};
-    }});
+// --- legend (toggles) ---
+(function legend(){{
+  const el=document.getElementById('legend');
+  ORDER.forEach(t=>{{
+    const n=DATA.counts[t]||0; if(!n)return;
+    const s=document.createElement('span');
+    s.style.color=COLOR[t]||'#6b7d7a';
+    s.textContent='● '+t+' ('+n+')';
+    if(HIDDEN.has(t))s.classList.add('off');
+    s.onclick=()=>{{HIDDEN.has(t)?HIDDEN.delete(t):HIDDEN.add(t);s.classList.toggle('off');draw();}};
+    el.appendChild(s);
   }});
-  const NS='http://www.w3.org/2000/svg';
+}})();
+
+// --- columnar graph: capped columns, height grows with content, scrollable ---
+function draw(){{
+  const svg=document.getElementById('svg');
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  const W=Math.max(document.getElementById('gwrap').clientWidth||900,600);
+  const deg={{}}; DATA.edges.forEach(e=>{{deg[e.src]=(deg[e.src]||0)+1;deg[e.dst]=(deg[e.dst]||0)+1;}});
+  const byType={{}};
+  DATA.nodes.forEach(n=>{{if(!HIDDEN.has(n.type))(byType[n.type]=byType[n.type]||[]).push(n);}});
+  const used=ORDER.filter(t=>byType[t]&&byType[t].length);
+  const shown={{}}, extra={{}};
+  used.forEach(t=>{{
+    // keep the best-connected nodes when a column is too long
+    const arr=byType[t].slice().sort((a,b)=>(deg[b.id]||0)-(deg[a.id]||0));
+    shown[t]=arr.slice(0,COL_CAP); extra[t]=arr.length-shown[t].length;
+  }});
+  const maxRows=Math.max(1,...used.map(t=>shown[t].length+(extra[t]?1:0)));
+  const H=Math.max(300,maxRows*ROW_H+40);
+  svg.setAttribute('viewBox','0 0 '+W+' '+H); svg.setAttribute('height',H);
+  const colW=W/Math.max(used.length,1), pos={{}}, NS='http://www.w3.org/2000/svg';
+  const mk=(tag,attrs)=>{{const el=document.createElementNS(NS,tag);for(const k in attrs)el.setAttribute(k,attrs[k]);return el;}};
+  used.forEach((t,ci)=>{{
+    const x=colW*ci+12;
+    svg.appendChild(mk('text',{{x:x,y:16,fill:COLOR[t]||'#6b7d7a','font-size':11,'font-weight':700}})).textContent=t;
+    shown[t].forEach((nd,ri)=>{{pos[nd.id]={{x:x,y:34+ri*ROW_H}};}});
+    if(extra[t]){{
+      svg.appendChild(mk('text',{{x:x,y:34+shown[t].length*ROW_H+3,fill:'#8aa','font-size':10}}))
+        .textContent='+'+extra[t]+' more (see tables)';
+    }}
+  }});
+  const g=mk('g',{{}}); svg.appendChild(g);
   DATA.edges.forEach(e=>{{
     const a=pos[e.src],b=pos[e.dst]; if(!a||!b)return;
-    const l=document.createElementNS(NS,'line');
-    l.setAttribute('x1',a.x);l.setAttribute('y1',a.y);
-    l.setAttribute('x2',b.x);l.setAttribute('y2',b.y);
-    l.setAttribute('stroke',e.rel==='resolves'?'#2b4a3f':'#1e2a2c');
-    l.setAttribute('stroke-width',e.rel==='resolves'?1.4:0.8);
-    svg.appendChild(l);
+    g.appendChild(mk('line',{{x1:a.x,y1:a.y,x2:b.x,y2:b.y,
+      stroke:e.rel==='resolves'?'#2b4a3f':'#1e2a2c','stroke-width':e.rel==='resolves'?1.2:0.7}}));
   }});
+  const maxChars=Math.max(8,Math.floor((colW-26)/5.6));
   DATA.nodes.forEach(nd=>{{
     const p=pos[nd.id]; if(!p)return;
-    const c=document.createElementNS(NS,'circle');
-    c.setAttribute('cx',p.x);c.setAttribute('cy',p.y);c.setAttribute('r',4.5);
-    c.setAttribute('fill',COLOR[nd.type]||'#6b7d7a');
-    const tt=document.createElementNS(NS,'title');
-    tt.textContent=nd.type+': '+nd.label; c.appendChild(tt);
+    const c=mk('circle',{{cx:p.x,cy:p.y,r:4,fill:COLOR[nd.type]||'#6b7d7a'}});
+    const tt=document.createElementNS(NS,'title'); tt.textContent=nd.type+': '+nd.label; c.appendChild(tt);
     svg.appendChild(c);
-    if(byType[nd.type].length<=26){{
-      const t=document.createElementNS(NS,'text');
-      t.setAttribute('x',p.x+7);t.setAttribute('y',p.y+3);
-      t.setAttribute('fill','#8aa');t.setAttribute('font-size','9');
-      t.textContent=nd.label.length>26?nd.label.slice(0,26)+'…':nd.label;
-      svg.appendChild(t);
-    }}
+    const lbl=nd.label.length>maxChars?nd.label.slice(0,maxChars-1)+'…':nd.label;
+    svg.appendChild(mk('text',{{x:p.x+8,y:p.y+3,fill:'#8aa','font-size':9}})).textContent=lbl;
+  }});
+}}
+draw();
+let _rt; window.addEventListener('resize',()=>{{clearTimeout(_rt);_rt=setTimeout(draw,200);}});
+
+// --- IP filter / expand ---
+function ipAll(open){{document.querySelectorAll('#ipgroups details.grp').forEach(d=>{{if(d.style.display!=='none')d.open=open;}});}}
+(function ipFilter(){{
+  const q=document.getElementById('ipq'), info=document.getElementById('ipn');
+  if(!q)return;
+  const groups=[...document.querySelectorAll('#ipgroups details.grp')];
+  q.addEventListener('input',()=>{{
+    const terms=q.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    let hits=0;
+    groups.forEach(d=>{{
+      let n=0;
+      d.querySelectorAll('tr[data-s]').forEach(tr=>{{
+        const ok=terms.every(t=>tr.dataset.s.includes(t));
+        tr.style.display=ok?'':'none'; if(ok)n++;
+      }});
+      d.style.display=n?'':'none';
+      if(terms.length)d.open=n>0&&n<=50;
+      hits+=n;
+    }});
+    info.textContent=terms.length?hits+' match(es)':'';
   }});
 }})();
 
@@ -1482,6 +1773,9 @@ def _cli() -> None:
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--timeout", type=float, default=15.0)
     p.add_argument("--max-nodes", type=int, default=2000)
+    p.add_argument("--crtsh-max", type=int, default=CRTSH_MAX_HOSTS,
+                   help=f"Max subdomains kept from crt.sh per domain "
+                        f"(default {CRTSH_MAX_HOSTS}, 0 = no limit).")
     p.add_argument("--html", default=None,
                    help="HTML report path (default: alongside the DB).")
     p.add_argument("--export", default="",
@@ -1496,6 +1790,7 @@ def _cli() -> None:
     agent = OsintGraphAgent(
         db_path=args.db, chain=args.chain, threads=args.threads,
         timeout=args.timeout, max_nodes=args.max_nodes,
+        crtsh_max=args.crtsh_max,
     )
     try:
         report = agent.run(args.seed)
@@ -1503,12 +1798,12 @@ def _cli() -> None:
         graph = agent.build_graph()
         html_path = args.html or (os.path.splitext(args.db)[0] + ".html")
         write_html_report(report, graph, html_path, db_path=args.db)
-        _log(f"[osint] report → {html_path}  "
+        _log(f"\\[osint] report → {html_path}  "
              f"(embedded SQLite + export JSON/CSV/TXT/GraphML from the page)",
              style="green")
         for extra in write_extra_exports(agent, report, graph,
                                          os.path.splitext(args.db)[0], args.export):
-            _log(f"[osint] {extra}", style="green")
+            _log(f"\\[osint] {extra}", style="green")
     finally:
         agent.close()
 
