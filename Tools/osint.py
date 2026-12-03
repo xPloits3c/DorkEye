@@ -5,7 +5,6 @@ Passive, keyless OSINT collection engine for the DorkEye Project.
 
 Lives in: DorkEye/Tools/osint.py
 
-Idea (inspired by Facepager's seed -> request -> child-nodes model):
   * You start from one or more SEED nodes (a domain, host, IP or URL).
   * Each node is passed through a CHAIN of steps. Every step queries a
     PASSIVE, KEYLESS public source and stores what it finds as CHILD nodes
