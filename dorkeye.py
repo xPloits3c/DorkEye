@@ -15,6 +15,7 @@ import hashlib
 import csv
 import re
 import signal
+import shutil
 import queue
 import threading
 from datetime import datetime
@@ -186,6 +187,8 @@ try:
     from osint import (
         OsintGraphAgent, save_osint_report, write_html_report, build_osint_html,
         write_extra_exports, default_db_path, BUILTIN_CHAINS,
+        run_dir as osint_run_dir, run_paths as osint_run_paths,
+        finalize_run as osint_finalize_run,
     )
     _OSINT_AVAILABLE = True
 except Exception:
@@ -208,6 +211,12 @@ except Exception:
         return ""
     def write_extra_exports(*a, **kw):  # type: ignore[no-redef]
         return []
+    def osint_run_dir(*a, **kw):        # type: ignore[no-redef]
+        return ""
+    def osint_run_paths(*a, **kw):      # type: ignore[no-redef]
+        return {}
+    def osint_finalize_run(*a, **kw):   # type: ignore[no-redef]
+        return {}
 # ─────────────────────────────────────────────────────────────────────────────
 
 VALID_MODES = ["soft", "medium", "aggressive"]
@@ -1734,7 +1743,8 @@ def run_wizard():
                     console.print(
                         f"\n[bold cyan]┌─[ OSINT Graph (level {osint_level}) ][/bold cyan]"
                         f"\n[bold cyan]└─>[/bold cyan] Seeding {len(_oseeds)} host(s)...\n")
-                    _run_osint(seeds=_oseeds, args=_mk_osint_args(osint_level))
+                    _run_osint(seeds=_oseeds, args=_mk_osint_args(osint_level),
+                               output_file=output or None)
             continue
 
         if choice == "2":
@@ -1840,7 +1850,8 @@ def run_wizard():
                     console.print(
                         f"\n[bold cyan]┌─[ OSINT Graph (level {osint_level}) ][/bold cyan]"
                         f"\n[bold cyan]└─>[/bold cyan] Seeding {len(_oseeds2)} host(s)...\n")
-                    _run_osint(seeds=_oseeds2, args=_mk_osint_args(osint_level))
+                    _run_osint(seeds=_oseeds2, args=_mk_osint_args(osint_level),
+                               output_file=output or None)
             continue
 
         console.print("[red][!] Invalid option.[/red]")
@@ -1940,13 +1951,15 @@ def _mk_osint_args(level, **over):
 
 def _osint_build(seeds, args, name_hint=None):
     """
-    Run the OSINT graph and return {html, base, db_path, note} (or None).
-    Writes the SQLite DB + any requested extra exports; the HTML is returned as a
-    string so the caller can either save it standalone or embed it as a tab.
+    Run the OSINT graph and return {html, base, db_path, note, run_dir, html_path}
+    (or None). The HTML is also returned as a string so the caller can embed it
+    as a tab of the unified report.
 
-    Every run starts from an empty graph. DB path: --osint-db when given;
-    otherwise Dump/<name_hint>_osint.sqlite (tab of a named report) or
-    Dump/osint_<first seed>_<timestamp>.sqlite (standalone run).
+    Every run gets its own folder (nothing is ever overwritten):
+        Dump/osint/<target>/<YYYY-MM-DD_HHMM>_<chain>[_<name_hint>]/
+            report.html · graph.sqlite · run.json · (+ --osint-export files)
+    and Dump/osint/index.html lists every run.
+    --osint-db PATH keeps the legacy layout: that DB, files named after it in Dump/.
     """
     if not _OSINT_AVAILABLE:
         console.print(
@@ -1960,33 +1973,61 @@ def _osint_build(seeds, args, name_hint=None):
 
     _dump_dir = Path(__file__).parent / "Dump"
     _dump_dir.mkdir(exist_ok=True)
+    _chain = _osint_chain(args)
+    _export = getattr(args, "osint_export", "")
     db_path = getattr(args, "osint_db", None)
-    if not db_path:
-        if name_hint:
-            db_path = str(_dump_dir / f"{name_hint}_osint.sqlite")
-        else:
-            db_path = default_db_path(seeds, str(_dump_dir))
-    agent = OsintGraphAgent(
-        db_path   = db_path,
-        chain     = _osint_chain(args),
-        threads   = getattr(args, "osint_threads", 2),
-        max_nodes = getattr(args, "osint_max_nodes", 2000),
-    )
+    rdir = None
+    agent = None
     try:
+        # Build the agent first when the path is explicit; otherwise validate
+        # the chain before creating the run folder (no empty folders on typos).
+        if not db_path:
+            if _chain not in BUILTIN_CHAINS and not os.path.isfile(_chain):
+                raise ValueError(
+                    f"Unknown OSINT chain '{_chain}'. Built-in: "
+                    f"{', '.join(BUILTIN_CHAINS)} — or pass a .json file path.")
+            rdir = osint_run_dir(seeds, _chain, str(_dump_dir), label=name_hint)
+            db_path = osint_run_paths(rdir)["db"]
+        agent = OsintGraphAgent(
+            db_path   = db_path,
+            chain     = _chain,
+            threads   = getattr(args, "osint_threads", 2),
+            max_nodes = getattr(args, "osint_max_nodes", 2000),
+        )
         report = agent.run(seeds)
         if not report:
             return None
         report.print_summary()
-        _base = str(_dump_dir / Path(db_path).stem)
         graph = agent.build_graph()
         html = build_osint_html(report, graph, db_path=db_path)
-        _extra = write_extra_exports(
-            agent, report, graph, _base, getattr(args, "osint_export", ""))
+
+        if rdir:
+            fin = osint_finalize_run(agent, report, graph, rdir, html=html,
+                                     export_spec=_export, label=name_hint,
+                                     dump_dir=str(_dump_dir))
+            _rel = os.path.relpath(rdir, str(Path(__file__).parent))
+            console.print(f"[bold green][✓] OSINT run folder → {_rich_escape(_rel)}{os.sep}[/bold green]")
+            _files = ", ".join(sorted(os.listdir(rdir)))
+            console.print(f"[dim]    {_rich_escape(_files)}[/dim]")
+            for _ln in fin.get("extras", []):
+                if "→" not in _ln:
+                    console.print(f"[yellow][OSINT] {_rich_escape(_ln)}[/yellow]")
+            if fin.get("index"):
+                _ri = os.path.relpath(fin["index"], str(Path(__file__).parent))
+                console.print(f"[dim]    all OSINT runs → {_rich_escape(_ri)}[/dim]")
+            note = "folder " + _rel
+            return {"html": html, "base": rdir, "db_path": db_path, "note": note,
+                    "run_dir": rdir, "html_path": fin.get("html")}
+
+        # Legacy --osint-db: files named after the DB, in Dump/.
+        _base = str(_dump_dir / Path(db_path).stem)
+        _extra = write_extra_exports(agent, report, graph, _base, _export)
         note = "export JSON/CSV/TXT/GraphML/SQLite from the page"
         if _extra:
             note += " · extra: " + ", ".join(
                 x.split(" → ")[-1].split("/")[-1] for x in _extra if "→" in x)
-        return {"html": html, "base": _base, "db_path": db_path, "note": note}
+        return {"html": html, "base": _base, "db_path": db_path, "note": note,
+                "run_dir": None, "html_path": None}
     except KeyboardInterrupt:
         console.print("\n[yellow][OSINT] Stopped by user.[/yellow]")
         return None
@@ -1994,19 +2035,28 @@ def _osint_build(seeds, args, name_hint=None):
         console.print(f"[yellow][OSINT] Error: {_rich_escape(str(_oe))}[/yellow]")
         return None
     finally:
-        agent.close()
+        if agent is not None:
+            agent.close()
+        # A run that produced no report leaves no half-empty folder behind.
+        if rdir and os.path.isdir(rdir) and not os.path.isfile(
+                os.path.join(rdir, "report.html")):
+            shutil.rmtree(rdir, ignore_errors=True)
 
 
 def _run_osint(seeds, args, output_file=None):
-    """Standalone OSINT run (no dork results to merge): write its own HTML."""
-    built = _osint_build(seeds, args)
+    """Standalone OSINT run (no dork results to merge): write its own HTML.
+    `output_file` (-o) only labels the run folder."""
+    _label = Path(str(output_file)).stem if output_file else None
+    built = _osint_build(seeds, args, name_hint=_label)
     if not built:
         return
-    path = built["base"] + ".html"
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(built["html"])
-    console.print(f"[bold green][✓] OSINT report → {path}[/bold green]  "
-                  f"[dim]({built['note']})[/dim]")
+    path = built.get("html_path")
+    if not path:                                   # legacy --osint-db layout
+        path = built["base"] + ".html"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(built["html"])
+    _rel = os.path.relpath(path, str(Path(__file__).parent))
+    console.print(f"[bold green][✓] OSINT report → {_rich_escape(_rel)}[/bold green]")
 
 
 def _read_html(path):
@@ -2224,14 +2274,14 @@ def main():
                         help="[adv] Extra OSINT seed(s) (domain/host/ip/url), added to the "
                              "-u / dork hosts. Alone: OSINT only. Repeatable.")
     parser.add_argument("--osint-db",        default=None,
-                        help="[adv] OSINT SQLite path, recreated every run (default: "
-                             "Dump/<-o name>_osint.sqlite, or Dump/osint_<seed>_<time>.sqlite)")
+                        help="[adv] Explicit OSINT SQLite path, recreated every run (default: a new "
+                             "folder per run, Dump/osint/<target>/<date>_<time>_<chain>[_<-o name>]/)")
     parser.add_argument("--osint-threads",   type=int, default=2,
                         help="[adv] OSINT worker threads (default: 2 — low for small devices)")
     parser.add_argument("--osint-max-nodes", type=int, default=2000,
                         help="[adv] Max OSINT nodes to collect (default: 2000)")
     parser.add_argument("--osint-export",    default="",
-                        help="[adv] Extra OSINT files alongside the HTML: csv,json,graphml,txt")
+                        help="[adv] Extra OSINT files in the run folder: csv,json,graphml,txt")
     # ─────────────────────────────────────────────────────────────────────────
 
     args = parser.parse_args()
@@ -2276,7 +2326,8 @@ def main():
         if not _seeds:
             parser.error("--osint needs a target: add a seed via --osint-seed, "
                          "or a URL via -u, or dorks via -d/--dg.")
-        _run_osint(seeds=_seeds, args=args, output_file=None)
+        # -o here only names the run folder (Dump/osint/<target>/<…>_<name>/).
+        _run_osint(seeds=_seeds, args=args, output_file=args.output)
         return
 
     if not args.dork and not args.dg and not getattr(args, "url", None) and not getattr(args, "file", None):

@@ -73,10 +73,11 @@ except Exception:  # pragma: no cover
         return s
 
     def _log(msg: str, style: str = "") -> None:
-        print(msg)
+        # Messages escape "[" for Rich (\\[osint]); plain print shows them bare.
+        print(msg.replace("\\[", "["))
 
 
-USER_AGENT = "DorkEye-OSINT/1.3 (+https://github.com/xPloits3c/dorkeye)"
+USER_AGENT = "DorkEye-OSINT/1.4 (+https://github.com/xPloits3c/dorkeye)"
 
 # ── MetaByte extractors ───────────────────────────────────────────────────────
 # MetaByte (xPloits3c/MetaByte) only extracts emails/phones/IPs/URLs from text
@@ -826,13 +827,13 @@ BUILTIN_CHAINS: Dict[str, List[Dict[str, Any]]] = {
 }
 
 
-def default_db_path(seeds: List[str], dump_dir: str = "Dump") -> str:
-    """Per-run default DB path: Dump/osint_<first seed>_<YYYYmmdd_HHMMSS>.sqlite."""
-    first = str(seeds[0]) if seeds else "graph"
-    host = urlparse(first).netloc if "://" in first else first
-    slug = re.sub(r"[^a-z0-9.-]+", "_", host.lower()).strip("._-")[:40] or "graph"
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return os.path.join(dump_dir, f"osint_{slug}_{stamp}.sqlite")
+def default_db_path(seeds: List[str], dump_dir: str = "Dump",
+                    chain: str = "recon-basic", label: Optional[str] = None) -> str:
+    """
+    Per-run default DB path, inside a brand-new run folder:
+    Dump/osint/<target>/<YYYY-MM-DD_HHMM>_<chain>[_<label>]/graph.sqlite
+    """
+    return run_paths(run_dir(seeds, chain, dump_dir, label))["db"]
 
 
 def load_chain(name_or_path: str) -> List[Dict[str, Any]]:
@@ -871,7 +872,14 @@ class OsintReport:
         _log(f"│  Nodes   : {self.total}", style="cyan")
         for t, c in sorted(self.counts.items(), key=lambda kv: -kv[1]):
             _log(f"│    {t:<8}: {c}", style="dim")
-        _log(f"└─ DB → {self.db_path}", style="bold green")
+        shown = self.db_path
+        try:
+            rel = os.path.relpath(self.db_path)
+            if not rel.startswith(".."):
+                shown = rel              # Dump/osint/… instead of /home/…/Dump/osint/…
+        except ValueError:               # other drive on Windows
+            pass
+        _log(f"└─ DB → {_re(shown)}", style="bold green")
 
 
 def save_osint_report(report: OsintReport, base_path: str) -> str:
@@ -1753,7 +1761,302 @@ function dl(kind){{
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  [11] Standalone entry point (for quick local testing).
+#  [11] Run folders — one self-describing folder per OSINT run
+#
+#      Dump/osint/
+#      ├── index.html                       ← every run, newest first
+#      └── <target>/
+#          └── <YYYY-MM-DD_HHMM>_<chain>[_<label>]/
+#              ├── report.html   graph.sqlite   run.json
+#              └── nodes.csv  graph.json  graph.graphml  summary.txt  (--export)
+# ══════════════════════════════════════════════════════════════════════════════
+
+__version__ = "1.4"
+
+OSINT_SUBDIR = "osint"
+
+# Fixed file names inside a run folder: the folder already says what/when.
+RUN_FILES: Dict[str, str] = {
+    "html": "report.html",
+    "db": "graph.sqlite",
+    "manifest": "run.json",
+    "csv": "nodes.csv",
+    "json": "graph.json",
+    "graphml": "graph.graphml",
+    "txt": "summary.txt",
+}
+
+# Two-letter second-level labels under a ccTLD (example.co.uk, example.com.br …).
+_SLD = {"co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "mil"}
+
+
+def _slug(value: Any, maxlen: int = 48) -> str:
+    """Filesystem-safe name: lowercase, [a-z0-9.-], everything else → '_'."""
+    s = re.sub(r"[^a-z0-9.-]+", "_", str(value).lower()).strip("._-")
+    return s[:maxlen].rstrip("._-") or "x"
+
+
+def _base_domain(host: str) -> str:
+    """dev.api.example.co.uk -> example.co.uk ; IPs are returned unchanged."""
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if len(labels) >= 3 and labels[-2] in _SLD and len(labels[-1]) == 2:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:]) if len(labels) >= 2 else host
+
+
+def target_slug(seeds: List[str]) -> str:
+    """
+    Folder name for the target of a run:
+      one seed                       -> example.com
+      many hosts of the same domain  -> example.com      (typical site: dorks)
+      many unrelated hosts           -> first-host.com+23
+    """
+    hosts: List[str] = []
+    for raw in seeds or []:
+        v, _ = OsintGraphAgent.classify_seed(str(raw))
+        if v and v not in hosts:
+            hosts.append(v)
+    if not hosts:
+        return "unknown"
+    if len(hosts) == 1:
+        return _slug(hosts[0])
+    bases = {_base_domain(h) for h in hosts}
+    if len(bases) == 1:
+        return _slug(bases.pop())
+    return f"{_slug(hosts[0], 40)}+{len(hosts) - 1}"
+
+
+def _chain_label(chain: str) -> str:
+    """'recon-ip' stays as is; a custom 'chains/my_chain.json' becomes 'my_chain'."""
+    return _slug(os.path.splitext(os.path.basename(str(chain)))[0], 32)
+
+
+def run_dir(seeds: List[str], chain: str, dump_dir: str = "Dump",
+            label: Optional[str] = None, when: Optional[datetime] = None) -> str:
+    """
+    Create and return a new, unique run folder:
+        <dump_dir>/osint/<target>/<YYYY-MM-DD_HHMM>_<chain>[_<label>]
+    Never reuses an existing folder (adds -2, -3 … within the same minute), so a
+    run can never overwrite an earlier one.
+    """
+    when = when or datetime.now()
+    name = f"{when:%Y-%m-%d_%H%M}_{_chain_label(chain)}"
+    if label:
+        lab = _slug(os.path.splitext(os.path.basename(str(label)))[0], 32)
+        if lab and lab != "x":
+            name += f"_{lab}"
+    parent = os.path.join(dump_dir, OSINT_SUBDIR, target_slug(seeds))
+    os.makedirs(parent, exist_ok=True)
+    path, n = os.path.join(parent, name), 1
+    while True:
+        try:
+            os.makedirs(path)
+            return path
+        except FileExistsError:
+            n += 1
+            path = os.path.join(parent, f"{name}-{n}")
+
+
+def run_paths(rdir: str) -> Dict[str, str]:
+    """Absolute-ish paths of every standard file of a run folder."""
+    return {k: os.path.join(rdir, v) for k, v in RUN_FILES.items()}
+
+
+def _duration(started: str, finished: str) -> Optional[float]:
+    try:
+        return round((datetime.fromisoformat(finished)
+                      - datetime.fromisoformat(started)).total_seconds(), 1)
+    except Exception:
+        return None
+
+
+def write_manifest(report: "OsintReport", graph: Dict[str, Any], rdir: str,
+                   label: Optional[str] = None,
+                   extra: Optional[Dict[str, Any]] = None) -> str:
+    """
+    run.json — what this folder is, readable without opening the DB:
+    target, seeds, chain, label, timing, counts, key findings, file list.
+    """
+    f = graph.get("findings", {}) or {}
+    counts = graph.get("counts", {}) or {}
+    nodes = graph.get("nodes", []) or []
+    trunc = {n["label"]: n["data"]["crtsh_truncated"] for n in nodes
+             if isinstance(n.get("data"), dict) and n["data"].get("crtsh_truncated")}
+    data: Dict[str, Any] = {
+        "tool": "DorkEye OSINT",
+        "version": __version__,
+        "target": os.path.basename(os.path.dirname(os.path.abspath(rdir))),
+        "label": label or "",
+        "seeds": list(report.seeds),
+        "chain": report.chain,
+        "started": report.started,
+        "finished": report.finished,
+        "duration_s": _duration(report.started, report.finished),
+        "nodes": report.total,
+        "counts": dict(sorted(counts.items())),
+        "summary": {
+            "hosts": counts.get("host", 0),
+            "ips": counts.get("ip", 0),
+            "vulnerable_ips": len(f.get("vulnerable_ips", []) or []),
+            "cves": len({c for v in f.get("vulnerable_ips", []) or []
+                         for c in v.get("vulns", [])}),
+            "interesting_hosts": len(f.get("interesting_hosts", []) or []),
+            "shared_ip_pivots": len((graph.get("clusters", {}) or {}).get("shared_ip", [])),
+            "emails": counts.get("email", 0),
+            "phones": counts.get("phone", 0),
+        },
+        "crtsh_truncated": trunc,
+    }
+    if extra:
+        data.update(extra)
+    path = os.path.join(rdir, RUN_FILES["manifest"])
+    # List the files after deciding the manifest path, so it lists itself too.
+    names = set(os.listdir(rdir)) | {RUN_FILES["manifest"]}
+    order = {v: i for i, v in enumerate(RUN_FILES.values())}
+    data["files"] = sorted(names, key=lambda x: (order.get(x, 99), x))
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    return path
+
+
+def _fmt_local(ts: str) -> str:
+    """ISO timestamp -> local '2026-12-03 21:29', same clock as the folder names."""
+    try:
+        return datetime.fromisoformat(ts).astimezone().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(ts)
+
+
+def list_runs(dump_dir: str = "Dump") -> List[Dict[str, Any]]:
+    """Every run folder that has a run.json, newest first."""
+    root = os.path.join(dump_dir, OSINT_SUBDIR)
+    runs: List[Dict[str, Any]] = []
+    if not os.path.isdir(root):
+        return runs
+    for target in sorted(os.listdir(root)):
+        tdir = os.path.join(root, target)
+        if not os.path.isdir(tdir):
+            continue
+        for name in os.listdir(tdir):
+            mpath = os.path.join(tdir, name, RUN_FILES["manifest"])
+            try:
+                with open(mpath, encoding="utf-8") as fh:
+                    m = json.load(fh)
+            except Exception:
+                continue
+            m["_rel"] = f"{target}/{name}"
+            runs.append(m)
+    runs.sort(key=lambda m: str(m.get("finished", "")), reverse=True)
+    return runs
+
+
+def update_index(dump_dir: str = "Dump") -> Optional[str]:
+    """(Re)write Dump/osint/index.html — one row per run, linking its report."""
+    runs = list_runs(dump_dir)
+    root = os.path.join(dump_dir, OSINT_SUBDIR)
+    if not os.path.isdir(root):
+        return None
+    rows = []
+    for m in runs:
+        s = m.get("summary", {}) or {}
+        rel = m["_rel"]
+        has_html = RUN_FILES["html"] in (m.get("files") or [])
+        link = (f'<a href="{_h(rel)}/{RUN_FILES["html"]}">open</a>' if has_html
+                else '<span class="dim">—</span>')
+        seeds = m.get("seeds", []) or []
+        seeds_txt = ", ".join(seeds[:3]) + (f" +{len(seeds) - 3}" if len(seeds) > 3 else "")
+        cves = s.get("cves", 0)
+        search = " ".join([m.get("target", ""), m.get("chain", ""), m.get("label", ""),
+                           " ".join(seeds), rel]).lower()
+        rows.append(
+            f'<tr data-s="{_h(search)}">'
+            f'<td class="nw">{_h(_fmt_local(m.get("finished", "")))}</td>'
+            f'<td><b>{_h(m.get("target", ""))}</b><br><span class="dim small">{_h(seeds_txt)}</span></td>'
+            f'<td class="nw">{_h(m.get("chain", ""))}</td><td>{_h(m.get("label", "")) or "<span class=dim>—</span>"}</td>'
+            f'<td class="r">{_h(m.get("nodes", 0))}</td><td class="r">{_h(s.get("hosts", 0))}</td>'
+            f'<td class="r">{_h(s.get("ips", 0))}</td>'
+            f'<td class="r">{f"<span class=crit>{cves}</span>" if cves else "0"}</td>'
+            f'<td>{link}</td><td class="dim small">{_h(rel)}/</td></tr>'
+        )
+    body = "".join(rows) or '<tr><td colspan="10" class="dim">no runs yet</td></tr>'
+    html = _INDEX_TEMPLATE.format(n=len(runs), rows=body,
+                                  updated=_h(datetime.now().strftime("%Y-%m-%d %H:%M")))
+    path = os.path.join(root, "index.html")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(html)
+    return path
+
+
+def finalize_run(agent: "OsintGraphAgent", report: "OsintReport", graph: Dict[str, Any],
+                 rdir: str, html: Optional[str] = None, export_spec: str = "",
+                 label: Optional[str] = None, dump_dir: Optional[str] = None,
+                 extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    Write everything a run folder holds: report.html, the optional exports,
+    run.json, then refresh Dump/osint/index.html. Returns the paths written.
+    """
+    paths = run_paths(rdir)
+    with open(paths["html"], "w", encoding="utf-8") as fh:
+        fh.write(html if html is not None
+                 else build_osint_html(report, graph, db_path=agent.db.path))
+    extras = write_extra_exports(agent, report, graph, rdir, export_spec)
+    manifest = write_manifest(report, graph, rdir, label=label, extra=extra)
+    if dump_dir is None:
+        # rdir = <dump>/osint/<target>/<run>
+        dump_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(rdir))))
+    try:
+        index = update_index(dump_dir)
+    except Exception as exc:          # the index is a convenience, never fatal
+        _log(f"\\[osint] index not updated: {_re(str(exc))}", style="yellow")
+        index = None
+    return {"dir": rdir, "html": paths["html"], "db": paths["db"],
+            "manifest": manifest, "extras": extras, "index": index}
+
+
+_INDEX_TEMPLATE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DorkEye OSINT — runs</title>
+<style>
+:root{{--bg:#000;--panel:rgba(0,12,0,0.85);--line:#00aa2a;--fg:#00ff41;--accent2:#00cc99;--crit:#ff3344;--dim:#009922}}
+*{{box-sizing:border-box}}
+body{{margin:0 auto;max-width:1400px;background:var(--bg);color:var(--fg);
+font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:24px}}
+h1{{font-size:20px;margin:0 0 2px}} .sub{{color:var(--dim);margin:0 0 14px}}
+input{{width:100%;background:#000;color:var(--fg);border:1px solid var(--line);border-radius:7px;
+padding:8px 10px;font:inherit;margin-bottom:10px}}
+.card{{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:4px 12px;overflow-x:auto}}
+table{{width:100%;border-collapse:collapse}}
+th,td{{text-align:left;padding:7px 8px;border-bottom:1px solid #0a3a14;vertical-align:top}}
+th{{color:var(--dim);font-weight:600;position:sticky;top:0;background:#000}}
+td.r,th.r{{text-align:right}} .nw{{white-space:nowrap}}
+a{{color:var(--accent2)}} .dim{{color:var(--dim)}} .small{{font-size:12px}} .crit{{color:var(--crit)}}
+tr:hover td{{background:#001a08}}
+</style></head><body>
+<h1>◢ DorkEye — OSINT runs</h1>
+<p class="sub">{n} run(s) in this folder · updated {updated} · newest first</p>
+<input id="q" type="search" placeholder="filter: target, seed, chain, label…" autocomplete="off">
+<div class="card"><table>
+<tr><th>Finished (local)</th><th>Target</th><th>Chain</th><th>Label</th><th class="r">Nodes</th>
+<th class="r">Hosts</th><th class="r">IPs</th><th class="r">CVE</th><th>Report</th><th>Folder</th></tr>
+{rows}</table></div>
+<script>
+document.getElementById('q').addEventListener('input',e=>{{
+  const t=e.target.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  document.querySelectorAll('tr[data-s]').forEach(r=>{{
+    r.style.display=t.every(x=>r.dataset.s.includes(x))?'':'none';}});
+}});
+</script>
+</body></html>"""
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  [12] Standalone entry point (for quick local testing).
 #      In normal use this module is driven by the DorkEye dispatcher.
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -1767,9 +2070,14 @@ def _cli() -> None:
                    help="Seed value (domain/host/ip/url). Repeatable.")
     p.add_argument("--chain", default="recon-basic",
                    help=f"Built-in ({', '.join(BUILTIN_CHAINS)}) or path to a .json chain.")
+    p.add_argument("--out-dir", default="Dump",
+                   help="Base output folder; each run gets its own sub-folder "
+                        "<out-dir>/osint/<target>/<date>_<time>_<chain>[_<label>]/ (default: Dump).")
+    p.add_argument("--label", default=None,
+                   help="Optional name appended to the run folder (e.g. a client or ticket).")
     p.add_argument("--db", default=None,
-                   help="SQLite output path, recreated on every run "
-                        "(default: Dump/osint_<seed>_<timestamp>.sqlite).")
+                   help="[legacy] explicit SQLite path, recreated on every run; the other "
+                        "files are written next to it as <name>.html/.csv/… (no run folder).")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--timeout", type=float, default=15.0)
     p.add_argument("--max-nodes", type=int, default=2000)
@@ -1777,18 +2085,29 @@ def _cli() -> None:
                    help=f"Max subdomains kept from crt.sh per domain "
                         f"(default {CRTSH_MAX_HOSTS}, 0 = no limit).")
     p.add_argument("--html", default=None,
-                   help="HTML report path (default: alongside the DB).")
+                   help="HTML report path (default: report.html in the run folder).")
     p.add_argument("--export", default="",
                    help="Extra files to also write: comma list of csv,json,graphml,txt.")
     args = p.parse_args()
 
     if not args.seed:
         p.error("at least one --seed is required in standalone mode")
-    if not args.db:
-        args.db = default_db_path(args.seed)
+
+    # Validate the chain before creating any folder.
+    try:
+        load_chain(args.chain)
+    except ValueError as exc:
+        p.error(str(exc))
+
+    rdir = None
+    if args.db:                                  # legacy: explicit DB path
+        db_path = args.db
+    else:
+        rdir = run_dir(args.seed, args.chain, args.out_dir, args.label)
+        db_path = run_paths(rdir)["db"]
 
     agent = OsintGraphAgent(
-        db_path=args.db, chain=args.chain, threads=args.threads,
+        db_path=db_path, chain=args.chain, threads=args.threads,
         timeout=args.timeout, max_nodes=args.max_nodes,
         crtsh_max=args.crtsh_max,
     )
@@ -1796,14 +2115,34 @@ def _cli() -> None:
         report = agent.run(args.seed)
         report.print_summary()
         graph = agent.build_graph()
-        html_path = args.html or (os.path.splitext(args.db)[0] + ".html")
-        write_html_report(report, graph, html_path, db_path=args.db)
-        _log(f"\\[osint] report → {html_path}  "
-             f"(embedded SQLite + export JSON/CSV/TXT/GraphML from the page)",
-             style="green")
-        for extra in write_extra_exports(agent, report, graph,
-                                         os.path.splitext(args.db)[0], args.export):
-            _log(f"\\[osint] {extra}", style="green")
+        if rdir:
+            html = build_osint_html(report, graph, db_path=db_path)
+            fin = finalize_run(agent, report, graph, rdir, html=html,
+                               export_spec=args.export, label=args.label,
+                               dump_dir=args.out_dir)
+            if args.html:
+                with open(args.html, "w", encoding="utf-8") as fh:
+                    fh.write(html)
+            _log(f"\\[osint] run folder → {_re(rdir)}{os.sep}", style="bold green")
+            files = sorted(os.listdir(rdir),
+                           key=lambda x: (list(RUN_FILES.values()).index(x)
+                                          if x in RUN_FILES.values() else 99, x))
+            for i, name in enumerate(files):
+                branch = "└─" if i == len(files) - 1 else "├─"
+                note = "  ← open this" if name == RUN_FILES["html"] else ""
+                _log(f"   {branch} {_re(name)}{note}", style="green")
+            for line in fin["extras"]:
+                if not line.startswith(("CSV", "JSON", "GraphML", "TXT")):
+                    _log(f"\\[osint] {_re(line)}", style="yellow")
+            if fin["index"]:
+                _log(f"\\[osint] all runs → {_re(fin['index'])}", style="green")
+        else:
+            html_path = args.html or (os.path.splitext(db_path)[0] + ".html")
+            write_html_report(report, graph, html_path, db_path=db_path)
+            _log(f"\\[osint] report → {_re(html_path)}", style="green")
+            for extra in write_extra_exports(agent, report, graph,
+                                             os.path.splitext(db_path)[0], args.export):
+                _log(f"\\[osint] {_re(extra)}", style="green")
     finally:
         agent.close()
 
@@ -1843,20 +2182,30 @@ def export_txt_summary(report: "OsintReport", graph: Dict[str, Any], path: str) 
 
 def write_extra_exports(agent: "OsintGraphAgent", report: "OsintReport",
                         graph: Dict[str, Any], base: str, spec: str) -> List[str]:
-    """Write optional extra files (csv/json/graphml/txt). Returns log lines."""
+    """
+    Write optional extra files (csv/json/graphml/txt). Returns log lines.
+    `base` is either a run folder (→ nodes.csv, graph.json, graph.graphml,
+    summary.txt inside it) or, for an explicit --db/--osint-db, a path prefix
+    (→ <base>.csv, <base>_graph.json, <base>.graphml, <base>_summary.txt).
+    """
+    if os.path.isdir(base):
+        names = {k: os.path.join(base, RUN_FILES[k]) for k in ("csv", "json", "graphml", "txt")}
+    else:
+        names = {"csv": base + ".csv", "json": base + "_graph.json",
+                 "graphml": base + ".graphml", "txt": base + "_summary.txt"}
     out: List[str] = []
     for fmt in [s.strip().lower() for s in (spec or "").split(",") if s.strip()]:
         try:
             if fmt == "csv":
-                out.append("CSV → " + agent.export_csv(base + ".csv"))
+                out.append("CSV → " + agent.export_csv(names["csv"]))
             elif fmt == "json":
-                with open(base + "_graph.json", "w", encoding="utf-8") as fh:
+                with open(names["json"], "w", encoding="utf-8") as fh:
                     json.dump(graph, fh, indent=2, ensure_ascii=False)
-                out.append("JSON → " + base + "_graph.json")
+                out.append("JSON → " + names["json"])
             elif fmt == "graphml":
-                out.append("GraphML → " + export_graphml(graph, base + ".graphml"))
+                out.append("GraphML → " + export_graphml(graph, names["graphml"]))
             elif fmt == "txt":
-                out.append("TXT → " + export_txt_summary(report, graph, base + "_summary.txt"))
+                out.append("TXT → " + export_txt_summary(report, graph, names["txt"]))
             else:
                 out.append(f"[skip] unknown export '{fmt}'")
         except Exception as exc:
