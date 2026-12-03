@@ -8,6 +8,8 @@ is nothing extra to install.
 
 ---
 
+<img width="1004" height="666" alt="image" src="https://github.com/user-attachments/assets/05279ee3-195f-48e6-af94-f995183fcd7e" />
+
 ## How it works
 
 1. **Seeds** — the starting points: the hosts found by your dorks, the `-u` URL, or explicit
@@ -60,6 +62,8 @@ file (see [Custom chains](#custom-chains)):
 | `recon-contacts` | rdap, crtsh, dns, internetdb, ipmeta, http — focused on emails and phones |
 
 ---
+
+<img width="1000" height="684" alt="image" src="https://github.com/user-attachments/assets/7ee7c061-f4a4-401a-9d78-27f1271350a3" />
 
 ## Flags
 
