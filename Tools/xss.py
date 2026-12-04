@@ -262,6 +262,25 @@ class _FallbackFingerprintRotator:
     def get_next(self) -> None:
         self.get_random()
 
+    @staticmethod
+    def _hints_for_ua(ua: str) -> Dict[str, str]:
+        """Best-effort Sec-CH-UA for the fallback path, inferred from the UA
+        string (the main path uses sqli's rotator, which sets them directly)."""
+        if "Edg/" in ua:      browser = "edge"
+        elif "OPR/" in ua:    browser = "opera"
+        elif "Firefox/" in ua: browser = "firefox"
+        elif "Chrome/" in ua: browser = "chrome"
+        else:                 browser = "safari"
+        if "Android" in ua:       os_name = "android"
+        elif "Windows" in ua:     os_name = "windows"
+        elif "Macintosh" in ua:   os_name = "macos"
+        elif "Linux" in ua:       os_name = "linux"
+        else:                     os_name = "windows"
+        try:
+            return _get_ua_manager().client_hints(browser, os_name)
+        except Exception:
+            return {}
+
     def build_headers(self, referer: str = "") -> Dict[str, str]:
         ua = getattr(self, "_ua", self._agents[0])
         headers = {
@@ -271,6 +290,7 @@ class _FallbackFingerprintRotator:
             "Accept-Encoding": "gzip, deflate, br",
             "Connection":      "keep-alive",
         }
+        headers.update(self._hints_for_ua(ua))
         if referer:
             headers["Referer"] = referer
         return headers

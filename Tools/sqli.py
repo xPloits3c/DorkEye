@@ -108,6 +108,9 @@ class HTTPFingerprint:
     sec_fetch_mode:  str
     sec_fetch_site:  str
     cache_control:   str
+    sec_ch_ua:          str = ""
+    sec_ch_ua_mobile:   str = ""
+    sec_ch_ua_platform: str = ""
 
 
 # ══════════════════════════════════════════════════════════════
@@ -180,6 +183,18 @@ USER_AGENTS: Dict[str, List[str]] = get_ua_manager().browser_pools()
 #  HTTPFingerprintRotator
 # ══════════════════════════════════════════════════════════════
 
+def _apply_client_hints(fp: "HTTPFingerprint") -> None:
+    """Fill a fingerprint's Sec-CH-UA fields from ua_manager (Chromium only)."""
+    try:
+        hints = get_ua_manager().client_hints(fp.browser, fp.os)
+    except Exception:
+        return
+    if hints:
+        fp.sec_ch_ua          = hints["Sec-CH-UA"]
+        fp.sec_ch_ua_mobile   = hints["Sec-CH-UA-Mobile"]
+        fp.sec_ch_ua_platform = hints["Sec-CH-UA-Platform"]
+
+
 class HTTPFingerprintRotator:
     """Rotates browser fingerprint profiles on every request."""
 
@@ -209,6 +224,7 @@ class HTTPFingerprintRotator:
                         sec_fetch_site  = fp_data["sec_fetch_site"],
                         cache_control   = fp_data["cache_control"],
                     ))
+                    _apply_client_hints(fingerprints[-1])
                 except KeyError:
                     continue
             return fingerprints
@@ -234,6 +250,7 @@ class HTTPFingerprintRotator:
                         sec_fetch_site  = sec_fetch.get("site", "none"),
                         cache_control   = resolve_reference(headers.get("cache_control", ""), common_headers),
                     ))
+                    _apply_client_hints(fingerprints[-1])
                 except Exception:
                     continue
 
@@ -267,6 +284,11 @@ class HTTPFingerprintRotator:
             "Connection":                "keep-alive",
             "Upgrade-Insecure-Requests": "1",
         }
+        fp = self.current_fingerprint
+        if fp.sec_ch_ua:
+            headers["Sec-CH-UA"]          = fp.sec_ch_ua
+            headers["Sec-CH-UA-Mobile"]   = fp.sec_ch_ua_mobile
+            headers["Sec-CH-UA-Platform"] = fp.sec_ch_ua_platform
         if referer:
             headers["Referer"] = referer
         return headers

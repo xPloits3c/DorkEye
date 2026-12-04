@@ -285,6 +285,36 @@ class UserAgentManager:
             ua = _RE_IOS.sub(r"\1 18_6", ua)
         return ua
 
+    def client_hints(self, browser: str, os_name: str,
+                      mobile: Optional[bool] = None) -> Dict[str, str]:
+        """Sec-CH-UA request headers for a Chromium browser, versioned from the
+        live Chrome major. Firefox and Safari send no client hints -> {}.
+        The brand version tracks ua_manager, so these never go stale either."""
+        b = (browser or "").lower()
+        o = (os_name or "").lower()
+        if not any(k in b for k in ("chrome", "edge", "opera", "brave", "samsung")):
+            return {}
+        c = self.data["chrome"]
+        chromium = f'"Chromium";v="{c}"'
+        grease = '"Not_A Brand";v="24"'          # GREASE brand (any value is valid)
+        if "edge" in b:
+            brands = f'{chromium}, "Microsoft Edge";v="{c}", {grease}'
+        elif "opera" in b:
+            brands = f'{chromium}, "Opera";v="{c - 15}", {grease}'
+        elif "samsung" in b or "brave" in b:
+            brands = f'{chromium}, {grease}'     # kept brand-neutral
+        else:
+            brands = f'"Google Chrome";v="{c}", {chromium}, {grease}'
+        if mobile is None:
+            mobile = o == "android" or b.endswith("_mobile") or "android" in b
+        platform = {"windows": "Windows", "macos": "macOS", "linux": "Linux",
+                    "android": "Android"}.get(o, "Windows")
+        return {
+            "Sec-CH-UA":          brands,
+            "Sec-CH-UA-Mobile":   "?1" if mobile else "?0",
+            "Sec-CH-UA-Platform": f'"{platform}"',
+        }
+
     def refresh_pools(self, chrome_pools: Dict[str, List[str]],
                       flat_pools: List[List[str]] = ()) -> None:
         """Rewrite already-imported pools *in place* after an update, so modules
