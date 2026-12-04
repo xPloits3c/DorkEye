@@ -764,8 +764,9 @@ python3 dorkeye.py -d "site:example.com" --osint --osint-export csv,json,graphml
 python3 dorkeye.py --osint-seed example.com --osint-db Dump/example_osint.sqlite --osint-threads 4 --osint-max-nodes 5000
 ```
 
-Every run starts a fresh graph: `Dump/<-o name>_osint.sqlite` with dorks,
-`Dump/osint_<seed>_<time>.sqlite` for OSINT-only runs, or the `--osint-db` path.
+Every run gets its own folder, `Dump/osint/<target>/<date>_<time>_<chain>[_<-o name>]/`,
+with `report.html`, `graph.sqlite` and `run.json`; `Dump/osint/index.html` lists every run.
+`--osint-db` skips the folder and uses that path instead.
 `--osint-threads` defaults to `2` (kept low for phones), `--osint-max-nodes` to `2000`.
 
 ---

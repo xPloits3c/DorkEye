@@ -270,8 +270,11 @@ DorkEye/
 │    ├── *.json
 │    ├── *.txt
 │    ├── *.html
-│    ├── *_osint.sqlite / osint_*.sqlite ← OSINT graph databases
-│    └── *.graphml                    ← OSINT graph export
+│    └── osint/                       ← OSINT runs, one folder each
+│         ├── index.html              ← list of every run (open this)
+│         └── <target>/<date>_<time>_<chain>[_<-o name>]/
+│              ├── report.html  graph.sqlite  run.json
+│              └── nodes.csv  graph.json  graph.graphml  summary.txt  (--osint-export)
 ```
 ---
 

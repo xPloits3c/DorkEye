@@ -230,10 +230,10 @@ URL or explicit seeds. Full guide: [osint.md](osint.md).
 |---------------------|-------------------------|-------------------------------------------------------------------------------|
 |`--osint [LEVEL]`    |off (`2` if no value)    |Run OSINT: `1` basic, `2` medium, `3` full, or a chain name / `.json` chain file|
 |`--osint-seed VALUE` |none                     |Extra seed, added to the dork / `-u` hosts. Repeatable. Alone, OSINT only      |
-|`--osint-db PATH`    |per run                  |SQLite graph, recreated every run; its name also names the report and exports  |
+|`--osint-db PATH`    |run folder               |Explicit SQLite path, recreated every run; skips the run folder                 |
 |`--osint-threads N`  |`2`                      |Worker threads per step                                                        |
 |`--osint-max-nodes N`|`2000`                   |Node cap per run                                                               |
-|`--osint-export LIST`|none                     |Extra files: `csv`, `json`, `graphml`, `txt` (comma-separated)                 |
+|`--osint-export LIST`|none                     |Extra files in the run folder: `csv`, `json`, `graphml`, `txt`                 |
 
 |Level|Chain          |Sources                                                       |
 |-----|---------------|--------------------------------------------------------------|
@@ -340,7 +340,7 @@ Only one input source per invocation.
 - With `-u`: the URL's host (plus `--osint-seed`) is the seed; without `--sqli`/`--xss`, execution stops after OSINT
 - `--osint-seed` with no other input runs OSINT only (no dork search)
 - Level `3` sends one HTTP request to each discovered host; levels `1` and `2` never contact the target
-- Every run starts a fresh SQLite graph: `Dump/<-o name>_osint.sqlite` with dorks, `Dump/osint_<seed>_<time>.sqlite` for OSINT-only runs, or the `--osint-db` path
+- Every run gets its own folder, `Dump/osint/<target>/<date>_<time>_<chain>[_<-o name>]/` (`report.html`, `graph.sqlite`, `run.json`, exports); `Dump/osint/index.html` lists every run. `--osint-db` skips the folder and uses that path
 
 ### `--dg` constraints
 

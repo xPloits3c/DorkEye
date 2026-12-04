@@ -292,6 +292,20 @@ def list_dump_files() -> dict:
             sz=p.stat().st_size; total+=sz
             files.append({'name':p.name,'size':sz,'size_str':_fmt_size(sz),
                           'mtime':datetime.fromtimestamp(p.stat().st_mtime).strftime('%Y-%m-%d %H:%M')})
+    # OSINT runs live in their own folders: Dump/osint/<target>/<run>/report.html
+    # (+ Dump/osint/index.html listing them). Show those reports too, by path.
+    osint_dir = DUMP_DIR / 'osint'
+    if osint_dir.is_dir():
+        extra = []
+        idx = osint_dir / 'index.html'
+        if idx.is_file():
+            extra.append(idx)
+        extra += [p for p in osint_dir.glob('*/*/report.html') if p.is_file()]
+        for p in sorted(extra, key=lambda x: x.stat().st_mtime, reverse=True):
+            sz=p.stat().st_size; total+=sz
+            files.append({'name':p.relative_to(DUMP_DIR).as_posix(),'size':sz,'size_str':_fmt_size(sz),
+                          'mtime':datetime.fromtimestamp(p.stat().st_mtime).strftime('%Y-%m-%d %H:%M')})
+        files.sort(key=lambda f: f['mtime'], reverse=True)
     return {'files':files,'total_size':total,'total_size_str':_fmt_size(total)}
 
 

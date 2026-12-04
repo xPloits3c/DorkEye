@@ -71,10 +71,10 @@ file (see [Custom chains](#custom-chains)):
 |------|---------|-------------|
 | `--osint [LEVEL]` | off (`2` when given without a value) | Run OSINT. `LEVEL` is `1`, `2`, `3`, a chain name or a `.json` chain file |
 | `--osint-seed VALUE` | none | Extra seed (domain, host, IP or URL), added to the dork / `-u` hosts. Repeatable. On its own it runs OSINT only, at level 2 |
-| `--osint-db PATH` | per run (see [Database](#database)) | SQLite database for the graph, recreated on every run. Its file name (without extension) also names the OSINT report and extra exports in `Dump/` |
+| `--osint-db PATH` | a new run folder (see [Where files go](#where-files-go)) | Explicit SQLite path, recreated on every run. Skips the run folder: the report and exports are named after the DB and written in `Dump/` |
 | `--osint-threads N` | `2` | Worker threads per step. Kept low for small devices |
 | `--osint-max-nodes N` | `2000` | Stop once this run has collected this many nodes (seeds included) |
-| `--osint-export LIST` | none | Extra files next to the HTML, comma-separated: `csv`, `json`, `graphml`, `txt` |
+| `--osint-export LIST` | none | Extra files in the run folder, comma-separated: `csv`, `json`, `graphml`, `txt` |
 
 Each worker waits 0.5 s before every source call, and each request times out after 15 s.
 
@@ -98,9 +98,45 @@ A URL seed is reduced to its host. An IPv4 address is treated as an IP; anything
 tabbed report, next to Dorks (and Analyze, DBScan or Crawl when those ran too).
 The report is `Dump/<-o name>.html`. When `-o` is `.json`, `.csv` or `.txt`, that file keeps
 the results and the tabbed report is written beside it with the same name and `.html`.
+The OSINT data of the run is also saved in its own run folder (below).
 
-**Standalone** (`--osint-seed` only, or `-u --osint`): the report is written to
-`Dump/<db name>.html`, e.g. `Dump/osint_example.com_20261110_190850.html`.
+**Standalone** (`--osint-seed` only, `-u --osint`, wizard): the report is the `report.html`
+of the run folder.
+
+### Where files go
+
+Every OSINT run gets its **own folder**, so nothing is ever overwritten and the name alone
+tells you what it is:
+
+```
+Dump/osint/
+├── index.html                                  ← every run, newest first (open this)
+└── example.com/                                ← target
+    ├── 2026-12-03_2129_recon-ip/               ← date_time_chain
+    │   ├── report.html                         ← the OSINT report
+    │   ├── graph.sqlite                        ← the graph database
+    │   ├── run.json                            ← what this run is (see below)
+    │   └── nodes.csv · graph.json · graph.graphml · summary.txt   (--osint-export)
+    └── 2026-12-03_2135_recon-basic_cliente_x/  ← …_<-o name> when -o is given
+```
+
+| Part of the name | Value |
+|------------------|-------|
+| Target folder | The seed (`example.com`). Many hosts of one domain — the usual `site:` dorks — use that domain. Unrelated hosts: `<first host>+<others>`, e.g. `site-one.com+2` |
+| Date and time | Local time when the run started, `YYYY-MM-DD_HHMM` |
+| Chain | `recon-basic`, `recon-ip`, `recon-passive`, `recon-contacts`, or the name of your `.json` chain |
+| Label | The `-o` name without extension (`-o cliente_x.html` → `_cliente_x`). In standalone mode, `--label` |
+
+Two runs in the same minute with the same name get `-2`, `-3`… at the end.
+
+**`run.json`** describes the run without opening the database: target, seeds, chain, label,
+start / end time and duration, node counts, a summary (hosts, IPs, vulnerable IPs, CVEs,
+interesting hosts, shared-IP pivots, emails, phones), whether crt.sh results were capped, and
+the list of files in the folder.
+
+**`Dump/osint/index.html`** is rewritten after every run: one row per run with date, target,
+chain, label, counts and a link to its report, plus a filter box. The Web Console lists it and
+every `report.html` in its result files.
 
 ### Report sections
 
@@ -108,22 +144,26 @@ the results and the tabbed report is written beside it with the same name and `.
 |---------|---------|
 | Graph | Interactive node/edge view, coloured by type |
 | Findings | IPs with known CVEs (with ports), hosts with telling names (`admin`, `dev`, `staging`, `vpn`, `jenkins`, `backup`…), most common open ports |
-| Contacts (MetaByte) | Emails and phone numbers found in RDAP records, pages and `security.txt` |
-| All IPs | Every IP with ports, ASN, organisation, country and PTR |
+| Contacts (MetaByte) | Emails from RDAP records, pages (`mailto:` included) and `security.txt`. Phone numbers only from RDAP, `tel:` links and `security.txt` |
+| All IPs | Every IP, grouped by ASN in collapsible blocks, with the hosts that resolve to it, ports, CVE count, country and PTR. A filter box searches IP, host, ASN, organisation, country, port and CVE |
 | Pivots — shared IP | IPs that serve more than one host |
 | ASN clusters | IPs grouped by autonomous system |
 
 The page works offline and can download the graph as JSON, CSV (nodes and edges), a TXT
-summary, GraphML and the SQLite database (embedded when it is 8 MB or smaller).
+summary, GraphML and the SQLite database (embedded when it is 3 MB or smaller; larger
+databases stay as `graph.sqlite` in the run folder).
 
 ### `--osint-export`
 
-| Value | File written in `Dump/` |
-|-------|-------------------------|
-| `csv` | `<name>.csv` — all nodes |
-| `json` | `<name>_graph.json` — nodes, edges, clusters, findings |
-| `graphml` | `<name>.graphml` — for Gephi, yEd, Cytoscape |
-| `txt` | `<name>_summary.txt` — plain-text summary: seeds, chain, counts, vulnerable IPs, interesting hosts, shared-IP pivots, contacts |
+| Value | File written in the run folder |
+|-------|--------------------------------|
+| `csv` | `nodes.csv` — all nodes |
+| `json` | `graph.json` — nodes, edges, clusters, findings |
+| `graphml` | `graph.graphml` — for Gephi, yEd, Cytoscape |
+| `txt` | `summary.txt` — plain-text summary: seeds, chain, counts, vulnerable IPs, interesting hosts, shared-IP pivots, contacts |
+
+With `--osint-db PATH` the files keep the old names in `Dump/`: `<name>.csv`,
+`<name>_graph.json`, `<name>.graphml`, `<name>_summary.txt`.
 
 ---
 
@@ -132,11 +172,10 @@ summary, GraphML and the SQLite database (embedded when it is 8 MB or smaller).
 Every run starts from an empty graph, so each report shows only the targets of that run and
 every seed is always queried again.
 
-| Run | Database (in `Dump/`) | Notes |
-|-----|-----------------------|-------|
-| Dorks + OSINT (`-d`, `--dg`, `-f`) | `<-o name>_osint.sqlite` | Rewritten together with the report when you reuse the same `-o` |
-| OSINT only (`--osint-seed`, `-u --osint`, wizard) | `osint_<first seed>_<date>_<time>.sqlite` | A new file every run — earlier runs are kept |
-| `--osint-db PATH` | `PATH` | Recreated from scratch at the start of the run |
+| Run | Database | Notes |
+|-----|----------|-------|
+| Default (any mode) | `graph.sqlite` in the run's own folder | A new folder every run — earlier runs are always kept |
+| `--osint-db PATH` | `PATH` | Recreated from scratch at the start of the run; report and exports named after it in `Dump/` |
 
 ```bash
 python dorkeye.py --osint-seed example.com --osint-db Dump/example_osint.sqlite
@@ -171,8 +210,8 @@ Node types a step can expand: `domain`, `host`, `ip`, `asn`, `url`, `email`, `ph
 ## Wizard and Web Console
 
 - **Wizard** — after the search options it asks `Enable OSINT? 0=no 1=basic 2=medium 3=full`.
-  OSINT then runs on the hosts in the results and writes its own report to
-  `Dump/osint_<first host>_<date>_<time>.html`.
+  OSINT then runs on the hosts in the results and writes its own run folder in
+  `Dump/osint/` (labelled with the output name you gave, if any).
 - **Web Console** — the **OSINT (--osint)** selector in the scan form (`Off`, `1 — basic`,
   `2 — medium`, `3 — full`) adds `--osint=N` to the job.
 
@@ -184,11 +223,14 @@ Node types a step can expand: `domain`, `host`, `ip`, `asn`, `url`, `email`, `ph
 |------|---------|-------------|
 | `--seed VALUE` | *(required)* | Seed (domain, host, IP or URL). Repeatable |
 | `--chain NAME` | `recon-basic` | Built-in chain name or path to a `.json` chain |
-| `--db PATH` | `Dump/osint_<seed>_<time>.sqlite` | SQLite output path, recreated every run |
+| `--out-dir DIR` | `Dump` | Base folder; the run goes in `DIR/osint/<target>/<date>_<time>_<chain>[_<label>]/` |
+| `--label NAME` | none | Name added to the run folder (client, ticket…) |
+| `--crtsh-max N` | `300` | Max subdomains kept from crt.sh per domain (`0` = no limit) |
+| `--db PATH` | none | Legacy: explicit SQLite path, no run folder; other files named after it |
 | `--threads N` | `2` | Worker threads |
 | `--timeout S` | `15` | Request timeout in seconds |
 | `--max-nodes N` | `2000` | Node cap |
-| `--html PATH` | next to the DB | HTML report path |
+| `--html PATH` | `report.html` in the run folder | Extra copy of the HTML report |
 | `--export LIST` | none | `csv`, `json`, `graphml`, `txt` |
 
 ---
