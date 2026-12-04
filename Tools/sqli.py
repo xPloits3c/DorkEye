@@ -39,6 +39,8 @@ import urllib3
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from ua_manager import get_manager as get_ua_manager
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ── Interrupt flags — mirrored from dorkeye.py signal handler ────────────────
@@ -112,6 +114,18 @@ class HTTPFingerprint:
 #  HTTP Fingerprinting helpers
 # ══════════════════════════════════════════════════════════════
 
+def _modernize_fingerprints(fps) -> None:
+    """Rewrite the browser versions in every fingerprint's User-Agent to the
+    current ones (ua_manager), so http_fingerprints.json never needs manual
+    version bumps. Headers, OS and device data stay untouched."""
+    if not isinstance(fps, dict):
+        return
+    mgr = get_ua_manager()
+    for fp in fps.values():
+        if isinstance(fp, dict) and fp.get("user_agent"):
+            fp["user_agent"] = mgr.modernize(fp["user_agent"])
+
+
 def load_http_fingerprints() -> Dict:
     """Load http_fingerprints.json; return a dict tagged with _mode."""
     fingerprint_file = Path(__file__).parent.parent / "http_fingerprints.json"
@@ -120,6 +134,7 @@ def load_http_fingerprints() -> Dict:
             data = json.load(f)
         if not isinstance(data, dict) or not data:
             raise ValueError("Fingerprint file is empty or invalid")
+        _modernize_fingerprints(data.get("fingerprints", data))
         if "fingerprints" in data:
             return {
                 "_mode":             "advanced",
@@ -156,31 +171,9 @@ def resolve_accept_language(fp_headers: Dict, language_profiles: Dict) -> str:
 #  User-Agent pool
 # ══════════════════════════════════════════════════════════════
 
-USER_AGENTS: Dict[str, List[str]] = {
-    "chrome": [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    ],
-    "firefox": [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
-        "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:121.0) Gecko/20100101 Firefox/121.0",
-    ],
-    "safari": [
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_1) AppleWebKit/605.1.15 "
-        "(KHTML, like Gecko) Version/17.1 Safari/605.1.15",
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 "
-        "(KHTML, like Gecko) Version/17.1 Mobile/15E148 Safari/604.1",
-    ],
-    "edge": [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
-    ],
-}
+# Single source of truth: ua_manager.py builds these from the current browser
+# versions (cached in ~/.dorkeye/user_agents.json, update prompt every 30 days).
+USER_AGENTS: Dict[str, List[str]] = get_ua_manager().browser_pools()
 
 
 # ══════════════════════════════════════════════════════════════

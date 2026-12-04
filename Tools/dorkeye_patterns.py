@@ -86,20 +86,15 @@ def label_from_score(score: int) -> str:
 #  FETCH CONSTANTS
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Shared User-Agent for page downloads.
-FETCH_UA: str = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+# User-Agents come from ua_manager.py (current Chrome/Firefox/Edge + Safari),
+# the single source of truth for every module.
+from ua_manager import get_manager as _get_ua_manager, SAFARI_AGENTS as _SAFARI
 
 # UA pool for rotation (PageFetchAgent+)
-FETCH_UA_POOL: list = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
-]
+FETCH_UA_POOL: list = _get_ua_manager().agents + list(_SAFARI)
+
+# Shared User-Agent for page downloads.
+FETCH_UA: str = FETCH_UA_POOL[0]
 
 # Binary/non-text extensions: these URLs are skipped during fetch.
 SKIP_EXTENSIONS: frozenset = frozenset({

@@ -20,6 +20,8 @@ import sqlite3
 import tempfile
 from datetime import datetime
 
+from version import __version__ as _DORKEYE_VERSION
+
 
 def _format_size(size):
 
@@ -746,7 +748,7 @@ def build_dork_html(results, stats, start_time, report_base="report"):
         parts.append(f"""        </tbody>
     </table>
     </div>
-    <div class="footer">DorkEye v5.2 &nbsp;|&nbsp; xploits3c &nbsp;|&nbsp; For authorized security research only</div>
+    <div class="footer">DorkEye v{_DORKEYE_VERSION} &nbsp;|&nbsp; xploits3c &nbsp;|&nbsp; For authorized security research only</div>
 </div>
 
 <div id="toast"></div>

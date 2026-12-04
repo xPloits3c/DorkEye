@@ -70,6 +70,9 @@ except ImportError:
     _HAS_FP_LOADER = False
 
 
+from ua_manager import get_manager as _get_ua_manager
+
+
 def _load_xss_ua_pool() -> List[str]:
     """
     Extract all User-Agent strings from http_fingerprints.json.
@@ -77,7 +80,7 @@ def _load_xss_ua_pool() -> List[str]:
 
     Uses sqli.load_http_fingerprints() so the JSON path resolution is shared
     between sqli.py and xss.py — no path duplication.
-    Returns an empty list if the file is missing or malformed (hardcoded fallback kicks in).
+    Returns an empty list if the file is missing or malformed (ua_manager pool kicks in).
     """
     if not _HAS_FP_LOADER:
         return []
@@ -238,22 +241,20 @@ class _FallbackFingerprintRotator:
     Minimal rotator used when sqli.HTTPFingerprintRotator cannot be imported.
 
     User-Agent priority:
-      1. _FP_UA_POOL  — 22 real-browser UAs from http_fingerprints.json  [NEW-A]
-      2. _HARDCODED_AGENTS — 3-entry emergency fallback (no JSON file present)
+      1. _FP_UA_POOL  — real-browser UAs from http_fingerprints.json, versions
+                        kept current by ua_manager.modernize()
+      2. ua_manager live pool — when the JSON file is missing
     """
-
-    _HARDCODED_AGENTS: List[str] = [
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2) AppleWebKit/605.1.15 "
-        "(KHTML, like Gecko) Version/18.2 Safari/605.1.15",
-    ]
 
     @property
     def _agents(self) -> List[str]:
-        """Return the fingerprint-file pool if loaded, else the hardcoded emergency list."""
-        return _FP_UA_POOL if _FP_UA_POOL else self._HARDCODED_AGENTS
+        """Fingerprint-file UAs with current browser versions, else the live
+        ua_manager pool. Versions are re-applied on every call, so an update
+        made at startup is picked up immediately."""
+        mgr = _get_ua_manager()
+        if _FP_UA_POOL:
+            return [mgr.modernize(ua) for ua in _FP_UA_POOL]
+        return mgr.agents
 
     def get_random(self) -> None:
         self._ua: str = random.choice(self._agents)
