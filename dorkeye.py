@@ -48,6 +48,8 @@ from sqli import (
     HTTPFingerprintRotator,
     USER_AGENTS,
 )
+from ua_manager import get_manager as get_ua_manager
+from version import __version__
 # ─────────────────────────────────────────────────────────────────────────────
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -341,7 +343,7 @@ def print_banner():
 
     INFO = (
         "[bold red]OSINT[/bold red][bold white] DORKING TOOL[/bold white]\n"
-        "[bold green]v5.2[/bold green]  [dim]stable[/dim]\n"
+        "[bold green]v" + __version__ + "[/bold green]  [dim]stable[/dim]\n"
         "\n"
         "[dim]▸ Author  │[/dim]  [yellow]xPloits3c I.C.W.T[/yellow]\n"
         "[dim]▸ GitHub  │[/dim]  [cyan]github.com/xPloits3c/DorkEye[/cyan]\n"
@@ -2204,7 +2206,7 @@ def main():
     greet_user()
 
     parser = argparse.ArgumentParser(
-        description="DorkEye v5.2 | OSINT Dorking Tool",
+        description=f"DorkEye v{__version__} | OSINT Dorking Tool",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   %(prog)s --ui                 # Web Console (8080)
@@ -2280,6 +2282,10 @@ def main():
                         help="[adv] OSINT worker threads (default: 2 — low for small devices)")
     parser.add_argument("--osint-max-nodes", type=int, default=2000,
                         help="[adv] Max OSINT nodes to collect (default: 2000)")
+    parser.add_argument("--version",         action="version",
+                        version=f"DorkEye v{__version__}")
+    parser.add_argument("--update-ua",       action="store_true",
+                        help="Update the User-Agent pool to the current Chrome/Firefox/Edge versions and exit")
     parser.add_argument("--osint-export",    default="",
                         help="[adv] Extra OSINT files in the run folder: csv,json,graphml,txt")
     # ─────────────────────────────────────────────────────────────────────────
@@ -2314,6 +2320,17 @@ def main():
         parser.error(f"Invalid mode '{args.mode}'. Available: {', '.join(VALID_MODES)}")
 
     print_banner()
+
+    # ── User-Agent freshness ─────────────────────────────────────────────────
+    _ua_mgr = get_ua_manager()
+    if args.update_ua:
+        ok = _ua_mgr.update()
+        console.print(("[green][+] " if ok else "[red][-] ") + _ua_mgr.status()
+                      + ("[/green]" if ok else "[/red]"))
+        return
+    _ua_mgr.ensure_fresh()
+    from dorkeye_patterns import FETCH_UA_POOL as _fetch_pool
+    _ua_mgr.refresh_pools(USER_AGENTS, [_fetch_pool])
 
     if args.create_config:
         create_sample_config()
