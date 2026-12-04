@@ -257,14 +257,6 @@ DorkEye/
 │        ├── JSON_exposure_dork.txt   ← JSON exposure dorks
 │        └── sql_dorks.txt            ← SQLi-oriented dorks
 │ /Screenshots/
-│    ├── dev_logo_0.png
-│    ├── dev_logo_1.png
-│    ├── dev5_menu_h0.png
-│    ├── dev5_menu_h1.png
-│    ├── directsqltest.png
-│    ├── directsqltesthtml.png
-│    ├── sqlmultipletestfromfile.png
-│    └── sqlmultipletestfromfilehtml.png
 │ /Dump/                              ← runtime output, not versioned (see .gitignore)
 │    ├── *.csv
 │    ├── *.json
