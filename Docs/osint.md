@@ -33,7 +33,7 @@ Everything is stored in a small SQLite graph, created fresh for every run (see [
 | `crtsh` | domain | Subdomains from Certificate Transparency logs (crt.sh) |
 | `dns` | domain, host | A / AAAA / MX / NS / TXT records (Cloudflare DNS-over-HTTPS) |
 | `wayback` | domain | Sample of archived URLs (Wayback Machine CDX, up to 40) |
-| `http` | host, domain | Status code, `Server` header, `<title>`, `security.txt`, emails/phones in the page |
+| `http` | host, domain | Status code, `Server` header, `<title>`, `security.txt`, emails/phones and wallet payment links in the page |
 | `internetdb` | IP | Open ports, CPEs, known CVEs, hostnames (Shodan InternetDB, keyless) |
 | `ptr` | IP | Reverse-DNS hostname (Cloudflare DNS-over-HTTPS) |
 | `ipmeta` | IP | ASN, organisation/ISP, country/city (ipwho.is, keyless) |
@@ -131,7 +131,7 @@ Two runs in the same minute with the same name get `-2`, `-3`… at the end.
 
 **`run.json`** describes the run without opening the database: target, seeds, chain, label,
 start / end time and duration, node counts, a summary (hosts, IPs, vulnerable IPs, CVEs,
-interesting hosts, shared-IP pivots, emails, phones), whether crt.sh results were capped, and
+interesting hosts, shared-IP pivots, emails, phones, wallets), whether crt.sh results were capped, and
 the list of files in the folder.
 
 **`Dump/osint/index.html`** is rewritten after every run: one row per run with date, target,
@@ -144,7 +144,7 @@ every `report.html` in its result files.
 |---------|---------|
 | Graph | Interactive node/edge view, coloured by type |
 | Findings | IPs with known CVEs (with ports), hosts with telling names (`admin`, `dev`, `staging`, `vpn`, `jenkins`, `backup`…), most common open ports |
-| Contacts (MetaByte) | Emails from RDAP records, pages (`mailto:` included) and `security.txt`. Phone numbers only from RDAP, `tel:` links and `security.txt` |
+| Contacts (MetaByte) | Emails from RDAP records, pages (`mailto:` included) and `security.txt`. Phone numbers only from RDAP, `tel:` links and `security.txt`. Wallets only from payment links (`bitcoin:`, `litecoin:`, `monero:`, `ethereum:`, `nano:`), written as `scheme:address` without the amount |
 | All IPs | Every IP, grouped by ASN in collapsible blocks, with the hosts that resolve to it, ports, CVE count, country and PTR. A filter box searches IP, host, ASN, organisation, country, port and CVE |
 | Pivots — shared IP | IPs that serve more than one host |
 | ASN clusters | IPs grouped by autonomous system |
@@ -203,7 +203,7 @@ A bare list (without the `"chain"` key) also works. Pass the file to `--osint`:
 python dorkeye.py --osint-seed example.com --osint=my_chain.json
 ```
 
-Node types a step can expand: `domain`, `host`, `ip`, `asn`, `url`, `email`, `phone`, `whois`, `meta`.
+Node types a step can expand: `domain`, `host`, `ip`, `asn`, `url`, `email`, `phone`, `wallet`, `whois`, `meta`.
 
 ---
 

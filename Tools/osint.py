@@ -120,6 +120,11 @@ def _extract_contacts(text: str) -> Tuple[List[str], List[str]]:
     return sorted(set(emails)), sorted(set(phones))
 
 _TEL_RE = re.compile(r"""href\s*=\s*["']\s*tel:([^"'>]+)["']""", re.IGNORECASE)
+# Wallet payment links (scheme:address?amount=..., as BIP 21 defines them)
+_PAYLINK_RE = re.compile(
+    r"""href\s*=\s*["']\s*(bitcoin|litecoin|monero|ethereum|nano):([^"'>\s]+)["']""",
+    re.IGNORECASE)
+_WALLET_RE = re.compile(r"^[A-Za-z0-9_]{20,130}$")
 _MAILTO_RE = re.compile(r"""href\s*=\s*["']\s*mailto:([^"'?>]+)""", re.IGNORECASE)
 
 
@@ -138,6 +143,27 @@ def _page_contacts(body: str, sec_txt: str = "") -> Tuple[List[str], List[str]]:
     tel = " ; ".join(unquote(t).strip() for t in _TEL_RE.findall(body))
     _, phones = _extract_contacts(tel + " ; " + (sec_txt or ""))
     return emails, phones
+
+
+def _page_wallets(body: str) -> List[str]:
+    """
+    Wallet addresses from payment links in a web page (nano:, bitcoin:,
+    litecoin:, monero:, ethereum:), as "scheme:address" without the amount.
+    Like phones, only explicit links count: a page full of hex is not a wallet.
+    """
+    wallets = set()
+    for scheme, rest in _PAYLINK_RE.findall(body or ""):
+        scheme = scheme.lower()
+        address = rest[2:] if rest.startswith("//") else rest
+        address = address.split("?", 1)[0]
+        if scheme == "ethereum":
+            # EIP-681: ethereum:[pay-]address[@chain_id][/function]
+            if address.startswith("pay-"):
+                address = address[len("pay-"):]
+            address = address.split("@", 1)[0].split("/", 1)[0]
+        if _WALLET_RE.match(address):
+            wallets.add(f"{scheme}:{address}")
+    return sorted(wallets)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  [1] Graph node
@@ -664,10 +690,14 @@ def resolve_http_meta(node: OsintNode, http: Http) -> List[OsintNode]:
     emails, phones = _page_contacts(body, sec_txt)
     meta["emails"] = emails
     meta["phones"] = phones
+    wallets = _page_wallets(body)
+    meta["wallets"] = wallets
     for e in emails:
         children.append(_child(node, e, "email", "http", {"on": host}))
     for p in phones:
         children.append(_child(node, p, "phone", "http", {"on": host}))
+    for w in wallets:
+        children.append(_child(node, w, "wallet", "http", {"on": host}))
     return children
 
 
@@ -1445,8 +1475,10 @@ def render_html(report: "OsintReport", graph: Dict[str, Any],
     # Contacts — email / phone nodes harvested via MetaByte.
     emails = sorted({n["label"] for n in graph["nodes"] if n["type"] == "email"})
     phones = sorted({n["label"] for n in graph["nodes"] if n["type"] == "phone"})
+    wallets = sorted({n["label"] for n in graph["nodes"] if n["type"] == "wallet"})
     emails_html = _fold(emails, _FOLD_TAGS)
     phones_html = _fold(phones, _FOLD_TAGS)
+    wallets_html = _fold(wallets, _FOLD_TAGS)
 
     sqlite_btn = (
         '<button onclick="dl(\'sqlite\')">⬇ SQLite</button>' if sqlite_b64 else ''
@@ -1464,7 +1496,7 @@ def render_html(report: "OsintReport", graph: Dict[str, Any],
         n_ips=n_ips, n_groups=n_groups,
         n_shared=len(graph["clusters"]["shared_ip"]),
         n_asn=len(graph["clusters"]["asn"]),
-        emails_html=emails_html, phones_html=phones_html,
+        emails_html=emails_html, phones_html=phones_html, wallets_html=wallets_html,
         sqlite_btn=sqlite_btn, sqlite_script=sqlite_script,
         data_json=data_json,
     )
@@ -1586,6 +1618,7 @@ border-radius:7px;padding:7px 10px;font:inherit}}
 <div class="grid">
   <div class="card"><div class="k">Emails</div><div style="margin-top:6px">{emails_html}</div></div>
   <div class="card"><div class="k">Phones</div><div style="margin-top:6px">{phones_html}</div></div>
+  <div class="card"><div class="k">Wallets</div><div style="margin-top:6px">{wallets_html}</div></div>
 </div>
 
 <h2>All IPs <span class="dim">· {n_ips} IP in {n_groups} ASN group(s)</span></h2>
@@ -1610,8 +1643,8 @@ border-radius:7px;padding:7px 10px;font:inherit}}
 <script>
 const DATA = JSON.parse(document.getElementById('data').textContent);
 const COLOR = {{domain:'#4aa3ff',host:'#39d98a',ip:'#ffb454',asn:'#ff5d6c',
-whois:'#9b8cff',email:'#f78fb3',phone:'#ffd93d',url:'#6b7d7a',meta:'#6b7d7a'}};
-const ORDER = ['domain','whois','host','ip','asn','email','phone','url','meta'];
+whois:'#9b8cff',email:'#f78fb3',phone:'#ffd93d',wallet:'#2ec4b6',url:'#6b7d7a',meta:'#6b7d7a'}};
+const ORDER = ['domain','whois','host','ip','asn','email','phone','wallet','url','meta'];
 const HIDDEN = new Set(['url','meta']);   // noisy by default
 const COL_CAP = 60;                        // max nodes drawn per column
 const ROW_H = 14;
@@ -1909,6 +1942,7 @@ def write_manifest(report: "OsintReport", graph: Dict[str, Any], rdir: str,
             "shared_ip_pivots": len((graph.get("clusters", {}) or {}).get("shared_ip", [])),
             "emails": counts.get("email", 0),
             "phones": counts.get("phone", 0),
+            "wallets": counts.get("wallet", 0),
         },
         "crtsh_truncated": trunc,
     }
@@ -2171,7 +2205,7 @@ def export_txt_summary(report: "OsintReport", graph: Dict[str, Any], path: str) 
     lines += [f"  {c['ip']} <- {', '.join(c['hosts'])}" for c in cl.get("shared_ip", [])] \
         or ["  none"]
     contacts = sorted({n["label"] for n in graph.get("nodes", [])
-                       if n.get("type") in ("email", "phone")})
+                       if n.get("type") in ("email", "phone", "wallet")})
     lines += ["", "Contacts:"]
     lines += [f"  {c}" for c in contacts] or ["  none"]
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
